@@ -436,7 +436,12 @@ export type ServerMessage =
       sourceSessionId?: string;
       tipCode?: string;
     }
-  | { type: "assistant"; message: AssistantMessage; messageUuid?: string }
+  | {
+      type: "assistant";
+      message: AssistantMessage;
+      messageUuid?: string;
+      isCodexBridgeCommand?: boolean;
+    }
   | {
       type: "tool_result";
       toolUseId: string;
@@ -552,6 +557,7 @@ export type ServerMessage =
       userMessageUuid?: string;
       isSynthetic?: boolean;
       isMeta?: boolean;
+      isCodexBridgeCommand?: boolean;
       imageCount?: number;
     }
   | { type: "window_list"; windows: WindowInfo[] }

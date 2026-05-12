@@ -14,6 +14,11 @@ export type CodexBridgeSlashCommand =
     };
 
 const GOAL_SUBCOMMANDS = new Set(["pause", "resume", "clear"]);
+const BRIDGE_HANDLED_COMMAND_PATTERN = /^\/(?:goal|experimental|resume)(?:\s|$)/;
+
+export function isCodexBridgeSlashCommandCandidate(input: string): boolean {
+  return BRIDGE_HANDLED_COMMAND_PATTERN.test(input.trim());
+}
 
 export function parseCodexBridgeSlashCommand(
   input: string,

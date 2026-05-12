@@ -18,6 +18,7 @@ import {
   type RewindFilesResult,
 } from "./sdk-process.js";
 import { CodexProcess, type CodexStartOptions } from "./codex-process.js";
+import { isCodexBridgeSlashCommandCandidate } from "./codex-slash-commands.js";
 import type {
   ServerMessage,
   ProcessStatus,
@@ -110,7 +111,9 @@ export type HistoryDeltaResult =
     };
 
 export interface QueuedCodexInput extends QueuedInputItem {
+  clientMessageId?: string;
   userMessageUuid?: string;
+  imageId?: string;
   images?: Array<{
     base64: string;
     mimeType: string;
@@ -1005,11 +1008,16 @@ export class SessionManager {
 
     for (const message of session.history) {
       if (message.type !== "user_input") continue;
+      if (message.isMeta === true) continue;
+      if (message.isCodexBridgeCommand === true) continue;
       observe(
         "userMessageUuid" in message ? message.userMessageUuid : undefined,
       );
     }
-    if (session.codexQueuedInput) {
+    if (
+      session.codexQueuedInput &&
+      !this.isPlainBridgeSlashCommand(session.codexQueuedInput)
+    ) {
       observe(session.codexQueuedInput.userMessageUuid);
     }
     return codexUserTurnUuid(Math.max(maxOrdinal, userTurnCount) + 1);
@@ -1172,13 +1180,19 @@ export class SessionManager {
     if (!session || session.provider !== "codex") return false;
     const current = session.codexQueuedInput;
     if (!current || current.itemId !== itemId) return false;
-    session.codexQueuedInput = {
+    const updated: QueuedCodexInput = {
       ...current,
       text,
       updatedAt: new Date().toISOString(),
       skills: options?.skills,
       mentions: options?.mentions,
     };
+    if (this.isPlainBridgeSlashCommand(updated)) {
+      delete updated.userMessageUuid;
+    } else {
+      updated.userMessageUuid ??= this.nextCodexUserTurnUuid(session);
+    }
+    session.codexQueuedInput = updated;
     session.lastActivityAt = new Date();
     this.broadcastCodexQueue(session);
     return true;
@@ -1210,6 +1224,31 @@ export class SessionManager {
     }
     if (!(session.process instanceof CodexProcess)) {
       return { ok: false, error: "No active Codex process." };
+    }
+
+    if (this.isPlainBridgeSlashCommand(queued)) {
+      session.codexQueuedInput = undefined;
+      session.lastActivityAt = new Date();
+      this.broadcastCodexQueue(session);
+
+      const userMsg = this.buildQueuedUserInputMessage(queued);
+      this.appendHistoryToSession(session, userMsg);
+      this.onMessage(session.id, userMsg);
+
+      try {
+        const handled = await session.process.handleBridgeSlashCommand(
+          queued.text,
+        );
+        if (!handled) {
+          this.sendQueuedCodexInput(session, queued);
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      return { ok: true };
     }
 
     try {
@@ -1260,7 +1299,41 @@ export class SessionManager {
     this.markPendingCodexUserEcho(session, userMsg);
     this.onMessage(session.id, userMsg);
 
-    session.process.sendInputStructured(queued.text, {
+    if (this.isPlainBridgeSlashCommand(queued)) {
+      void session.process
+        .handleBridgeSlashCommand(queued.text)
+        .then((handled) => {
+          if (!handled) this.sendQueuedCodexInput(session, queued);
+        })
+        .catch((err) => {
+          console.error(
+            `[session] Failed to handle queued Codex slash command:`,
+            err,
+          );
+          this.sendQueuedCodexInput(session, queued);
+        });
+      return;
+    }
+
+    this.sendQueuedCodexInput(session, queued);
+  }
+
+  private isPlainBridgeSlashCommand(queued: QueuedCodexInput): boolean {
+    return (
+      isCodexBridgeSlashCommandCandidate(queued.text) &&
+      !queued.imageId &&
+      !queued.imageCount &&
+      !queued.images?.length &&
+      !queued.skills?.length &&
+      !queued.mentions?.length
+    );
+  }
+
+  private sendQueuedCodexInput(
+    session: SessionInfo,
+    queued: QueuedCodexInput,
+  ): void {
+    (session.process as CodexProcess).sendInputStructured(queued.text, {
       images: queued.images,
       skills: queued.skills,
       mentions: queued.mentions,
@@ -1271,7 +1344,11 @@ export class SessionManager {
     return {
       type: "user_input",
       text: queued.text,
+      ...(queued.clientMessageId ? { clientMessageId: queued.clientMessageId } : {}),
       ...(queued.userMessageUuid ? { userMessageUuid: queued.userMessageUuid } : {}),
+      ...(this.isPlainBridgeSlashCommand(queued)
+        ? { isCodexBridgeCommand: true }
+        : {}),
       timestamp: new Date().toISOString(),
       ...(queued.imageCount ? { imageCount: queued.imageCount } : {}),
       ...(queued.imageRefs ? { images: queued.imageRefs } : {}),
@@ -1501,6 +1578,7 @@ export class SessionManager {
     for (const msg of session.history) {
       if (
         msg.type === "user_input" &&
+        msg.isCodexBridgeCommand !== true &&
         !(
           "userMessageUuid" in msg &&
           (msg as Record<string, unknown>).userMessageUuid

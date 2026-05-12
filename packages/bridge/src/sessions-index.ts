@@ -1702,6 +1702,8 @@ export interface SessionHistoryMessage {
   timestamp?: string;
   /** Skill loading prompt or other meta message (rendered as a chip). */
   isMeta?: boolean;
+  /** Bridge-handled command transcript item, not part of Codex thread history. */
+  isCodexBridgeCommand?: boolean;
   /** Number of images attached to this user message (for display indicator). */
   imageCount?: number;
   toolUseId?: string;

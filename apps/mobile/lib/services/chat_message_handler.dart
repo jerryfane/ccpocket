@@ -73,6 +73,10 @@ class ChatStateUpdate {
   /// than creating a duplicate.
   final ({String text, String uuid, String? clientMessageId})? userUuidUpdate;
 
+  /// Client message id whose optimistic Codex UUID should be cleared because
+  /// the Bridge handled it locally instead of starting a Codex turn.
+  final String? clearUserUuidClientMessageId;
+
   const ChatStateUpdate({
     this.status,
     this.permissionMode,
@@ -104,6 +108,7 @@ class ChatStateUpdate {
     this.toolUseIdsToHide = const {},
     this.replaceEntries = false,
     this.userUuidUpdate,
+    this.clearUserUuidClientMessageId,
   });
 }
 
@@ -247,12 +252,26 @@ class ChatMessageHandler {
         :final text,
         :final clientMessageId,
         :final userMessageUuid,
+        :final isCodexBridgeCommand,
         :final isSynthetic,
         :final isMeta,
       ):
         // Skip synthetic and meta messages (e.g. plan approval, Task agent
         // prompts, skill loading prompts).
         if (isSynthetic || isMeta) return const ChatStateUpdate();
+        if (isCodexBridgeCommand) {
+          return ChatStateUpdate(
+            clearUserUuidClientMessageId: clientMessageId,
+            entriesToAdd: [
+              UserChatEntry(
+                text,
+                clientMessageId: clientMessageId,
+                isCodexBridgeCommand: true,
+                status: MessageStatus.sent,
+              ),
+            ],
+          );
+        }
         if (userMessageUuid != null) {
           // SDK echoed user message with UUID — update existing entry's UUID
           // so it becomes rewindable, instead of adding a duplicate.
@@ -566,6 +585,7 @@ class ChatMessageHandler {
             status: MessageStatus.sent,
             clientMessageId: m.clientMessageId,
             messageUuid: m.userMessageUuid,
+            isCodexBridgeCommand: m.isCodexBridgeCommand,
             imageCount: m.imageCount,
             imageUrls: m.imageUrls,
             timestamp: ts,

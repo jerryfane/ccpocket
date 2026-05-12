@@ -1463,6 +1463,27 @@ void main() {
       expect(update.userUuidUpdate!.uuid, 'uuid-1');
     });
 
+    test('bridge command user_input clears optimistic UUID and stays visible', () {
+      final update = handler.handle(
+        const UserInputMessage(
+          text: '/goal Ship it',
+          clientMessageId: 'cm-goal',
+          isCodexBridgeCommand: true,
+        ),
+        isBackground: false,
+      );
+
+      expect(update.clearUserUuidClientMessageId, 'cm-goal');
+      expect(update.userUuidUpdate, isNull);
+      expect(update.entriesToAdd, hasLength(1));
+      final entry = update.entriesToAdd.single as UserChatEntry;
+      expect(entry.text, '/goal Ship it');
+      expect(entry.clientMessageId, 'cm-goal');
+      expect(entry.messageUuid, isNull);
+      expect(entry.isCodexBridgeCommand, isTrue);
+      expect(entry.status, MessageStatus.sent);
+    });
+
     test('synthetic user_input is skipped', () {
       final update = handler.handle(
         const UserInputMessage(text: 'synthetic', isSynthetic: true),
