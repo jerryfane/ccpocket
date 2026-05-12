@@ -63,6 +63,10 @@ function restoreEnvVar(key: string, value: string | undefined): void {
 
 describe("CodexProcess (app-server)", () => {
   beforeEach(() => {
+    restoreEnvVar("BRIDGE_PORT", undefined);
+    restoreEnvVar("BRIDGE_CODEX_APP_SERVER_MODE", "private");
+    restoreEnvVar("BRIDGE_CODEX_APP_SERVER_PORT", undefined);
+    restoreEnvVar("BRIDGE_CODEX_APP_SERVER_URL", undefined);
     spawnMock.mockReset();
     fakeChildren.length = 0;
     spawnMock.mockImplementation(() => {
@@ -174,6 +178,193 @@ describe("CodexProcess (app-server)", () => {
         networkAccessEnabled: false,
       }),
     );
+
+    proc.stop();
+  });
+
+  it("handles Bridge goal slash commands through goal RPCs", async () => {
+    const { proc, child, messages, emitRpc } =
+      await startCodexProcessWithThread("thr_goal");
+
+    const setPromise = proc.handleBridgeSlashCommand("/goal Ship it");
+    const setReq = await waitForOutgoingRequest(child, "thread/goal/set");
+    expect(setReq.params).toEqual({
+      threadId: "thr_goal",
+      objective: "Ship it",
+    });
+    emitRpc({
+      id: setReq.id,
+      result: {
+        goal: {
+          threadId: "thr_goal",
+          objective: "Ship it",
+          status: "active",
+          tokenBudget: null,
+          tokensUsed: 0,
+          timeUsedSeconds: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
+    });
+    await expect(setPromise).resolves.toBe(true);
+    expect(lastAssistantText(messages)).toContain("Goal set: Ship it");
+
+    const showPromise = proc.handleBridgeSlashCommand("/goal");
+    const showReq = await waitForOutgoingRequest(child, "thread/goal/get");
+    expect(showReq.params).toEqual({ threadId: "thr_goal" });
+    emitRpc({
+      id: showReq.id,
+      result: {
+        goal: {
+          threadId: "thr_goal",
+          objective: "Ship it",
+          status: "active",
+          tokenBudget: 100,
+          tokensUsed: 20,
+          timeUsedSeconds: 5,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
+    });
+    await expect(showPromise).resolves.toBe(true);
+    expect(lastAssistantText(messages)).toContain("Budget: 20/100 tokens");
+
+    const pausePromise = proc.handleBridgeSlashCommand("/goal pause");
+    const pauseReq = await waitForOutgoingRequest(child, "thread/goal/set");
+    expect(pauseReq.params).toEqual({
+      threadId: "thr_goal",
+      status: "paused",
+    });
+    emitRpc({
+      id: pauseReq.id,
+      result: {
+        goal: {
+          threadId: "thr_goal",
+          objective: "Ship it",
+          status: "paused",
+          tokenBudget: null,
+          tokensUsed: 0,
+          timeUsedSeconds: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
+    });
+    await expect(pausePromise).resolves.toBe(true);
+    expect(lastAssistantText(messages)).toContain("Goal paused: Ship it");
+
+    const resumePromise = proc.handleBridgeSlashCommand("/goal resume");
+    const resumeReq = await waitForOutgoingRequest(child, "thread/goal/set");
+    expect(resumeReq.params).toEqual({
+      threadId: "thr_goal",
+      status: "active",
+    });
+    emitRpc({
+      id: resumeReq.id,
+      result: {
+        goal: {
+          threadId: "thr_goal",
+          objective: "Ship it",
+          status: "active",
+          tokenBudget: null,
+          tokensUsed: 0,
+          timeUsedSeconds: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
+    });
+    await expect(resumePromise).resolves.toBe(true);
+    expect(lastAssistantText(messages)).toContain("Goal resumed: Ship it");
+
+    const clearPromise = proc.handleBridgeSlashCommand("/goal clear");
+    const clearReq = await waitForOutgoingRequest(child, "thread/goal/clear");
+    expect(clearReq.params).toEqual({ threadId: "thr_goal" });
+    emitRpc({ id: clearReq.id, result: { cleared: true } });
+    await expect(clearPromise).resolves.toBe(true);
+    expect(lastAssistantText(messages)).toBe("Goal cleared.");
+
+    proc.stop();
+  });
+
+  it("handles Bridge experimental slash commands through experimental RPCs", async () => {
+    const { proc, child, messages, emitRpc } =
+      await startCodexProcessWithThread("thr_experimental");
+
+    const listPromise = proc.handleBridgeSlashCommand("/experimental");
+    const listReq = await waitForOutgoingRequest(
+      child,
+      "experimentalFeature/list",
+    );
+    expect(listReq.params).toEqual({ cursor: null, limit: 100 });
+    emitRpc({
+      id: listReq.id,
+      result: {
+        data: [
+          {
+            name: "apps",
+            stage: "beta",
+            displayName: "Apps",
+            description: "Use app connectors",
+            announcement: null,
+            enabled: true,
+            defaultEnabled: false,
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+    await expect(listPromise).resolves.toBe(true);
+    expect(lastAssistantText(messages)).toContain(
+      "- apps (Apps): on [beta]",
+    );
+
+    const setPromise = proc.handleBridgeSlashCommand("/experimental apps off");
+    const setReq = await waitForOutgoingRequest(
+      child,
+      "experimentalFeature/enablement/set",
+    );
+    expect(setReq.params).toEqual({ enablement: { apps: false } });
+    emitRpc({ id: setReq.id, result: { enablement: { apps: false } } });
+    await expect(setPromise).resolves.toBe(true);
+    expect(lastAssistantText(messages)).toBe(
+      "Experimental feature 'apps' disabled.",
+    );
+
+    proc.stop();
+  });
+
+  it("emits graceful assistant text for unsupported Bridge slash RPCs", async () => {
+    const { proc, child, messages, emitRpc } =
+      await startCodexProcessWithThread("thr_unsupported_goal");
+
+    const handledPromise = proc.handleBridgeSlashCommand("/goal Ship it");
+    const req = await waitForOutgoingRequest(child, "thread/goal/set");
+    emitRpc({
+      id: req.id,
+      error: { code: -32601, message: "Method not found" },
+    });
+
+    await expect(handledPromise).resolves.toBe(true);
+    expect(lastAssistantText(messages)).toBe(
+      "This Codex app-server does not support /goal yet. Update Codex and try again.",
+    );
+
+    proc.stop();
+  });
+
+  it("handles Bridge resume help without sending an RPC", async () => {
+    process.env.BRIDGE_CODEX_APP_SERVER_URL = "ws://127.0.0.1:8767";
+    const { proc, child, messages } =
+      await startCodexProcessWithThread("thr_resume_help");
+
+    await expect(proc.handleBridgeSlashCommand("/resume")).resolves.toBe(true);
+    expect(lastAssistantText(messages)).toContain(
+      "codex resume --all --remote ws://127.0.0.1:8767",
+    );
+    expect(() => nextOutgoingRequest(child)).toThrow();
 
     proc.stop();
   });
@@ -2351,6 +2542,64 @@ async function waitForOutgoingRequest(
     await tick();
   }
   throw new Error(`Expected outgoing ${method} request was not found`);
+}
+
+async function startCodexProcessWithThread(
+  threadId: string,
+): Promise<{
+  proc: CodexProcess;
+  child: FakeChildProcess;
+  messages: unknown[];
+  emitRpc: (message: Record<string, unknown>) => void;
+}> {
+  const proc = new CodexProcess("linux");
+  const messages: unknown[] = [];
+  proc.on("message", (msg) => messages.push(msg));
+
+  process.env.BRIDGE_CODEX_APP_SERVER_MODE = "private";
+  proc.start(`/tmp/${threadId}`);
+  const child = fakeChildren[0];
+  const emitRpc = (message: Record<string, unknown>) => {
+    child.stdout.emit("data", `${JSON.stringify(message)}\n`);
+  };
+
+  await tick();
+  const initReq = nextOutgoingRequest(child);
+  emitRpc({ id: initReq.id, result: {} });
+  await tick();
+  nextOutgoingNotification(child);
+
+  const startReq = nextOutgoingRequest(child);
+  expect(startReq.method).toBe("thread/start");
+  emitRpc({
+    id: startReq.id,
+    result: {
+      thread: { id: threadId },
+      model: "gpt-5.5",
+    },
+  });
+
+  await tick();
+  drainSkillsList(child);
+
+  return { proc, child, messages, emitRpc };
+}
+
+function lastAssistantText(messages: unknown[]): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index] as
+      | {
+          type?: unknown;
+          message?: { content?: Array<{ type?: unknown; text?: unknown }> };
+        }
+      | undefined;
+    if (message?.type !== "assistant") continue;
+    const text = message.message?.content?.find(
+      (item) => item.type === "text" && typeof item.text === "string",
+    )?.text;
+    if (typeof text === "string") return text;
+  }
+  return undefined;
 }
 
 function consumeOutgoing(
