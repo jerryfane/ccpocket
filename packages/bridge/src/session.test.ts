@@ -14,6 +14,7 @@ const { codexInstances, sdkInstances, fakeDirs, fakeFiles } = vi.hoisted(
       stop: ReturnType<typeof vi.fn>;
       sendInputStructured: ReturnType<typeof vi.fn>;
       steerInputStructured: ReturnType<typeof vi.fn>;
+      handleBridgeSlashCommand: ReturnType<typeof vi.fn>;
       emit: (event: string, ...args: unknown[]) => boolean;
     }>,
     sdkInstances: [] as Array<{
@@ -80,6 +81,7 @@ vi.mock("./codex-process.js", () => ({
     public stop = vi.fn(() => {});
     public sendInputStructured = vi.fn();
     public steerInputStructured = vi.fn(async () => {});
+    public handleBridgeSlashCommand = vi.fn(async () => true);
 
     constructor() {
       super();
@@ -678,6 +680,178 @@ describe("SessionManager codex path", () => {
           entry.msg.text === "Steer this",
       ),
     ).toBe(true);
+  });
+
+  it("drains queued bridge slash commands without starting a codex turn", async () => {
+    const forwarded: Array<{ sessionId: string; msg: ServerMessage }> = [];
+    const manager = new SessionManager((sessionId, msg) => {
+      forwarded.push({ sessionId, msg });
+    });
+
+    const sessionId = manager.create(
+      "/tmp/project-codex",
+      undefined,
+      undefined,
+      undefined,
+      "codex",
+    );
+    const proc = codexInstances[0];
+    proc.isWaitingForInput = false;
+    expect(
+      manager.queueCodexInput(sessionId, {
+        itemId: "queued-goal",
+        text: "/goal Ship it",
+        clientMessageId: "cm-goal",
+        createdAt: "2026-04-25T00:00:00.000Z",
+      }),
+    ).toBe(true);
+    expect(manager.get(sessionId)?.codexQueuedInput?.userMessageUuid).toBeUndefined();
+
+    proc.isWaitingForInput = true;
+    proc.emit("input_ready");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(proc.handleBridgeSlashCommand).toHaveBeenCalledWith("/goal Ship it");
+    expect(proc.sendInputStructured).not.toHaveBeenCalled();
+    expect(
+      forwarded.some(
+        (entry) =>
+          entry.msg.type === "user_input" &&
+          entry.msg.text === "/goal Ship it" &&
+          entry.msg.clientMessageId === "cm-goal" &&
+          entry.msg.isCodexBridgeCommand === true &&
+          !entry.msg.userMessageUuid,
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps queued image-backed slash text on the codex turn path", () => {
+    const manager = new SessionManager(() => {});
+    const sessionId = manager.create(
+      "/tmp/project-codex",
+      undefined,
+      undefined,
+      undefined,
+      "codex",
+    );
+    expect(
+      manager.queueCodexInput(sessionId, {
+        itemId: "queued-image-goal",
+        text: "/goal inspect this",
+        createdAt: "2026-04-25T00:00:00.000Z",
+        imageId: "gallery-image",
+        userMessageUuid: "codex:user-turn:1",
+      }),
+    ).toBe(true);
+
+    expect(manager.get(sessionId)?.codexQueuedInput).toMatchObject({
+      text: "/goal inspect this",
+      imageId: "gallery-image",
+      userMessageUuid: "codex:user-turn:1",
+    });
+  });
+
+  it("updates queued codex turn metadata when slash command text changes", () => {
+    const manager = new SessionManager(() => {});
+    const sessionId = manager.create(
+      "/tmp/project-codex",
+      undefined,
+      undefined,
+      undefined,
+      "codex",
+    );
+    expect(
+      manager.queueCodexInput(sessionId, {
+        itemId: "queued-edit",
+        text: "real queued turn",
+        createdAt: "2026-04-25T00:00:00.000Z",
+        userMessageUuid: "codex:user-turn:1",
+      }),
+    ).toBe(true);
+    expect(manager.get(sessionId)?.codexQueuedInput?.userMessageUuid).toBe(
+      "codex:user-turn:1",
+    );
+
+    expect(
+      manager.updateCodexQueuedInput(sessionId, "queued-edit", "/goal Ship it"),
+    ).toBe(true);
+    expect(manager.get(sessionId)?.codexQueuedInput?.userMessageUuid).toBeUndefined();
+
+    expect(
+      manager.updateCodexQueuedInput(sessionId, "queued-edit", "real queued turn"),
+    ).toBe(true);
+    expect(manager.get(sessionId)?.codexQueuedInput?.userMessageUuid).toBe(
+      "codex:user-turn:1",
+    );
+  });
+
+  it("handles queued bridge slash commands when steering", async () => {
+    const forwarded: Array<{ sessionId: string; msg: ServerMessage }> = [];
+    const manager = new SessionManager((sessionId, msg) => {
+      forwarded.push({ sessionId, msg });
+    });
+
+    const sessionId = manager.create(
+      "/tmp/project-codex",
+      undefined,
+      undefined,
+      undefined,
+      "codex",
+    );
+    expect(
+      manager.queueCodexInput(sessionId, {
+        itemId: "queued-steer-goal",
+        text: "/goal Ship it",
+        clientMessageId: "cm-steer-goal",
+        createdAt: "2026-04-25T00:00:00.000Z",
+      }),
+    ).toBe(true);
+    codexInstances[0].handleBridgeSlashCommand.mockImplementationOnce(
+      async () => {
+        codexInstances[0].emit("message", {
+          type: "assistant",
+          isCodexBridgeCommand: true,
+          message: {
+            id: "goal-response",
+            role: "assistant",
+            content: [{ type: "text", text: "Goal set: Ship it" }],
+            model: "",
+          },
+        } as ServerMessage);
+        return true;
+      },
+    );
+
+    const result = await manager.steerCodexQueuedInput(
+      sessionId,
+      "queued-steer-goal",
+    );
+
+    expect(result).toEqual({ ok: true });
+    expect(codexInstances[0].handleBridgeSlashCommand).toHaveBeenCalledWith(
+      "/goal Ship it",
+    );
+    expect(codexInstances[0].steerInputStructured).not.toHaveBeenCalled();
+    expect(
+      forwarded.some(
+        (entry) =>
+          entry.msg.type === "user_input" &&
+          entry.msg.text === "/goal Ship it" &&
+          entry.msg.clientMessageId === "cm-steer-goal" &&
+          entry.msg.isCodexBridgeCommand === true,
+      ),
+    ).toBe(true);
+    const userIndex = forwarded.findIndex(
+      (entry) =>
+        entry.msg.type === "user_input" && entry.msg.text === "/goal Ship it",
+    );
+    const assistantIndex = forwarded.findIndex(
+      (entry) =>
+        entry.msg.type === "assistant" &&
+        entry.msg.isCodexBridgeCommand === true,
+    );
+    expect(userIndex).toBeGreaterThanOrEqual(0);
+    expect(assistantIndex).toBeGreaterThan(userIndex);
   });
 
   it("keeps queued codex input when steer fails", async () => {

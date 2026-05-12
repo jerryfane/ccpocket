@@ -209,6 +209,10 @@ describe("CodexProcess (app-server)", () => {
     });
     await expect(setPromise).resolves.toBe(true);
     expect(lastAssistantText(messages)).toContain("Goal set: Ship it");
+    expect(lastAssistantMessage(messages)).toMatchObject({
+      type: "assistant",
+      isCodexBridgeCommand: true,
+    });
 
     const showPromise = proc.handleBridgeSlashCommand("/goal");
     const showReq = await waitForOutgoingRequest(child, "thread/goal/get");
@@ -285,6 +289,60 @@ describe("CodexProcess (app-server)", () => {
     emitRpc({ id: clearReq.id, result: { cleared: true } });
     await expect(clearPromise).resolves.toBe(true);
     expect(lastAssistantText(messages)).toBe("Goal cleared.");
+
+    proc.stop();
+  });
+
+  it("tags overlapping Bridge slash command replies", async () => {
+    const { proc, child, messages, emitRpc } =
+      await startCodexProcessWithThread("thr_goal_overlap");
+
+    const firstPromise = proc.handleBridgeSlashCommand("/goal First");
+    const firstReq = await waitForOutgoingRequest(child, "thread/goal/set");
+    const secondPromise = proc.handleBridgeSlashCommand("/goal Second");
+    const secondReq = await waitForOutgoingRequest(child, "thread/goal/set");
+
+    emitRpc({
+      id: secondReq.id,
+      result: {
+        goal: {
+          threadId: "thr_goal_overlap",
+          objective: "Second",
+          status: "active",
+          tokenBudget: null,
+          tokensUsed: 0,
+          timeUsedSeconds: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
+    });
+    await expect(secondPromise).resolves.toBe(true);
+    expect(lastAssistantMessage(messages)).toMatchObject({
+      type: "assistant",
+      isCodexBridgeCommand: true,
+    });
+
+    emitRpc({
+      id: firstReq.id,
+      result: {
+        goal: {
+          threadId: "thr_goal_overlap",
+          objective: "First",
+          status: "active",
+          tokenBudget: null,
+          tokensUsed: 0,
+          timeUsedSeconds: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
+    });
+    await expect(firstPromise).resolves.toBe(true);
+    expect(lastAssistantMessage(messages)).toMatchObject({
+      type: "assistant",
+      isCodexBridgeCommand: true,
+    });
 
     proc.stop();
   });
@@ -2598,6 +2656,14 @@ function lastAssistantText(messages: unknown[]): string | undefined {
       (item) => item.type === "text" && typeof item.text === "string",
     )?.text;
     if (typeof text === "string") return text;
+  }
+  return undefined;
+}
+
+function lastAssistantMessage(messages: unknown[]): unknown {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index] as { type?: unknown } | undefined;
+    if (message?.type === "assistant") return message;
   }
   return undefined;
 }

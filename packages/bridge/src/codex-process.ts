@@ -264,6 +264,7 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
   private lastPlanItemText: string | null = null;
   /** Last assistant text message — used as `result` in completion notification. */
   private lastResultText: string | null = null;
+  private bridgeSlashCommandDepth = 0;
   private pendingPlanCompletion: {
     toolUseId: string;
     planText: string;
@@ -378,7 +379,12 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
     const command = parseCodexBridgeSlashCommand(text);
     if (!command) return false;
 
-    await this.executeBridgeSlashCommand(command);
+    this.bridgeSlashCommandDepth += 1;
+    try {
+      await this.executeBridgeSlashCommand(command);
+    } finally {
+      this.bridgeSlashCommandDepth -= 1;
+    }
     return true;
   }
 
@@ -392,6 +398,9 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
         content: [{ type: "text", text }],
         model: this.getMessageModel(),
       },
+      ...(this.bridgeSlashCommandDepth > 0
+        ? { isCodexBridgeCommand: true }
+        : {}),
     });
   }
 
