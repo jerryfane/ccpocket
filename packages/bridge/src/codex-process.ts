@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { rm, writeFile } from "node:fs/promises";
 import type { ServerMessage, ProcessStatus } from "./parser.js";
 import {
+  parseCodexBridgeSlashCommand,
+  type CodexBridgeSlashCommand,
+} from "./codex-slash-commands.js";
+import {
   createCodexTransport,
   buildCodexSpawnSpec,
   type CodexTransport,
@@ -184,6 +188,23 @@ interface CodexModelListResponse {
   nextCursor?: unknown;
 }
 
+interface CodexThreadGoal {
+  objective: string;
+  status: string;
+  tokenBudget: number | null;
+  tokensUsed: number;
+  timeUsedSeconds: number;
+}
+
+interface CodexExperimentalFeature {
+  name: string;
+  stage: string;
+  displayName: string | null;
+  description: string | null;
+  enabled: boolean;
+  defaultEnabled: boolean;
+}
+
 export class CodexProcess extends EventEmitter<CodexProcessEvents> {
   private transport: CodexTransport | null = null;
   private _status: ProcessStatus = "starting";
@@ -351,6 +372,178 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
    */
   async archiveThread(threadId: string): Promise<void> {
     await this.request("thread/archive", { threadId });
+  }
+
+  async handleBridgeSlashCommand(text: string): Promise<boolean> {
+    const command = parseCodexBridgeSlashCommand(text);
+    if (!command) return false;
+
+    await this.executeBridgeSlashCommand(command);
+    return true;
+  }
+
+  emitAssistantText(text: string): void {
+    this.lastResultText = text;
+    this.emitMessage({
+      type: "assistant",
+      message: {
+        id: randomUUID(),
+        role: "assistant",
+        content: [{ type: "text", text }],
+        model: this.getMessageModel(),
+      },
+    });
+  }
+
+  private async executeBridgeSlashCommand(
+    command: CodexBridgeSlashCommand,
+  ): Promise<void> {
+    try {
+      switch (command.type) {
+        case "invalid":
+          this.emitAssistantText(command.message);
+          return;
+        case "resume":
+          this.emitResumeHelp();
+          return;
+        case "goal":
+          await this.executeGoalSlashCommand(command);
+          return;
+        case "experimental":
+          await this.executeExperimentalSlashCommand(command);
+          return;
+      }
+    } catch (err) {
+      this.emitAssistantText(this.formatBridgeSlashCommandError(command, err));
+    }
+  }
+
+  private async executeGoalSlashCommand(
+    command: Extract<CodexBridgeSlashCommand, { type: "goal" }>,
+  ): Promise<void> {
+    if (!this._threadId) {
+      this.emitAssistantText("No active Codex thread is available yet.");
+      return;
+    }
+
+    switch (command.action) {
+      case "show": {
+        const goal = await this.getGoal();
+        this.emitAssistantText(formatGoalDisplay(goal));
+        return;
+      }
+      case "set": {
+        const goal = await this.setGoal({ objective: command.objective });
+        this.emitAssistantText(formatGoalMutation("Goal set", goal));
+        return;
+      }
+      case "pause": {
+        const goal = await this.setGoal({ status: "paused" });
+        this.emitAssistantText(formatGoalMutation("Goal paused", goal));
+        return;
+      }
+      case "resume": {
+        const goal = await this.setGoal({ status: "active" });
+        this.emitAssistantText(formatGoalMutation("Goal resumed", goal));
+        return;
+      }
+      case "clear": {
+        await this.clearGoal();
+        this.emitAssistantText("Goal cleared.");
+        return;
+      }
+    }
+  }
+
+  private async getGoal(): Promise<CodexThreadGoal | null> {
+    const response = await this.request("thread/goal/get", {
+      threadId: this._threadId,
+    });
+    return readGoalResponse(response, "goal", true);
+  }
+
+  private async setGoal(params: {
+    objective?: string;
+    status?: "active" | "paused";
+  }): Promise<CodexThreadGoal | null> {
+    const response = await this.request("thread/goal/set", {
+      threadId: this._threadId,
+      ...params,
+    });
+    return readGoalResponse(response, "goal", false);
+  }
+
+  private async clearGoal(): Promise<void> {
+    await this.request("thread/goal/clear", { threadId: this._threadId });
+  }
+
+  private async executeExperimentalSlashCommand(
+    command: Extract<CodexBridgeSlashCommand, { type: "experimental" }>,
+  ): Promise<void> {
+    switch (command.action) {
+      case "list": {
+        const features = await this.listExperimentalFeatures();
+        this.emitAssistantText(formatExperimentalFeatureList(features));
+        return;
+      }
+      case "set": {
+        await this.setExperimentalFeatureEnablement(
+          command.feature,
+          command.enabled,
+        );
+        this.emitAssistantText(
+          `Experimental feature '${command.feature}' ${command.enabled ? "enabled" : "disabled"}.`,
+        );
+        return;
+      }
+    }
+  }
+
+  private async listExperimentalFeatures(): Promise<CodexExperimentalFeature[]> {
+    const features: CodexExperimentalFeature[] = [];
+    let cursor: string | null = null;
+
+    do {
+      const response = await this.request("experimentalFeature/list", {
+        cursor,
+        limit: 100,
+      });
+      const page = readExperimentalFeatureListResponse(response);
+      features.push(...page.data);
+      cursor = page.nextCursor;
+    } while (cursor);
+
+    return features;
+  }
+
+  private async setExperimentalFeatureEnablement(
+    feature: string,
+    enabled: boolean,
+  ): Promise<void> {
+    await this.request("experimentalFeature/enablement/set", {
+      enablement: { [feature]: enabled },
+    });
+  }
+
+  private emitResumeHelp(): void {
+    const remoteUrl = process.env.BRIDGE_CODEX_APP_SERVER_URL?.trim();
+    const command = remoteUrl
+      ? `codex resume --all --remote ${remoteUrl}`
+      : "codex resume --all --remote <codex-app-server-url>";
+    this.emitAssistantText(
+      `Use the ccpocket session list to resume an existing Codex session. For terminal handoff, run: ${command}`,
+    );
+  }
+
+  private formatBridgeSlashCommandError(
+    command: CodexBridgeSlashCommand,
+    err: unknown,
+  ): string {
+    if (isUnsupportedRpcError(err)) {
+      return `This Codex app-server does not support ${bridgeSlashCommandName(command)} yet. Update Codex and try again.`;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return `Could not run ${bridgeSlashCommandName(command)}: ${message}`;
   }
 
   async readThread(
@@ -3701,6 +3894,119 @@ function normalizePlanStatus(raw: unknown): string {
     case "pending":
     default:
       return "pending";
+  }
+}
+
+function readGoalResponse(
+  response: unknown,
+  field: string,
+  nullable: boolean,
+): CodexThreadGoal | null {
+  const record = asRecord(response);
+  const goal = record?.[field];
+  if (goal == null && nullable) return null;
+  return normalizeGoal(goal);
+}
+
+function normalizeGoal(value: unknown): CodexThreadGoal | null {
+  const record = asRecord(value);
+  if (!record || typeof record.objective !== "string") return null;
+  return {
+    objective: record.objective,
+    status: typeof record.status === "string" ? record.status : "active",
+    tokenBudget:
+      typeof record.tokenBudget === "number" ? record.tokenBudget : null,
+    tokensUsed: typeof record.tokensUsed === "number" ? record.tokensUsed : 0,
+    timeUsedSeconds:
+      typeof record.timeUsedSeconds === "number" ? record.timeUsedSeconds : 0,
+  };
+}
+
+function formatGoalDisplay(goal: CodexThreadGoal | null): string {
+  if (!goal) return "No active goal.";
+  const budget =
+    goal.tokenBudget == null
+      ? ""
+      : `\nBudget: ${goal.tokensUsed}/${goal.tokenBudget} tokens`;
+  const time =
+    goal.timeUsedSeconds > 0 ? `\nElapsed: ${goal.timeUsedSeconds}s` : "";
+  return `Goal: ${goal.objective}\nStatus: ${goal.status}${budget}${time}`;
+}
+
+function formatGoalMutation(
+  prefix: string,
+  goal: CodexThreadGoal | null,
+): string {
+  if (!goal) return `${prefix}.`;
+  return `${prefix}: ${goal.objective}\nStatus: ${goal.status}`;
+}
+
+function readExperimentalFeatureListResponse(response: unknown): {
+  data: CodexExperimentalFeature[];
+  nextCursor: string | null;
+} {
+  const record = asRecord(response);
+  const data = Array.isArray(record?.data)
+    ? record.data.map(normalizeExperimentalFeature).filter((value) => !!value)
+    : [];
+  const nextCursor =
+    typeof record?.nextCursor === "string" ? record.nextCursor : null;
+  return { data, nextCursor };
+}
+
+function normalizeExperimentalFeature(
+  value: unknown,
+): CodexExperimentalFeature | null {
+  const record = asRecord(value);
+  if (!record || typeof record.name !== "string") return null;
+  return {
+    name: record.name,
+    stage: typeof record.stage === "string" ? record.stage : "beta",
+    displayName:
+      typeof record.displayName === "string" ? record.displayName : null,
+    description:
+      typeof record.description === "string" ? record.description : null,
+    enabled: record.enabled === true,
+    defaultEnabled: record.defaultEnabled === true,
+  };
+}
+
+function formatExperimentalFeatureList(
+  features: CodexExperimentalFeature[],
+): string {
+  if (features.length === 0) return "No experimental features found.";
+  const lines = features
+    .map((feature) => {
+      const state = feature.enabled ? "on" : "off";
+      const label = feature.displayName
+        ? `${feature.name} (${feature.displayName})`
+        : feature.name;
+      return `- ${label}: ${state} [${feature.stage}]`;
+    })
+    .join("\n");
+  return `Experimental features:\n${lines}`;
+}
+
+function isUnsupportedRpcError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const message = err.message.toLowerCase();
+  return (
+    message.includes("method not found") ||
+    message.includes("unknown method") ||
+    message.includes("unsupported")
+  );
+}
+
+function bridgeSlashCommandName(command: CodexBridgeSlashCommand): string {
+  switch (command.type) {
+    case "goal":
+      return "/goal";
+    case "experimental":
+      return "/experimental";
+    case "resume":
+      return "/resume";
+    case "invalid":
+      return `/${command.command}`;
   }
 }
 
