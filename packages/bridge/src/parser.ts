@@ -442,7 +442,13 @@ export type ServerMessage =
       tipCode?: string;
       codexCliJoin?: CodexCliJoinTarget;
     }
-  | { type: "assistant"; message: AssistantMessage; messageUuid?: string }
+  | {
+      type: "assistant";
+      message: AssistantMessage;
+      messageUuid?: string;
+      isCodexBridgeCommand?: boolean;
+      codexBridgeCommandId?: string;
+    }
   | {
       type: "tool_result";
       toolUseId: string;
@@ -556,6 +562,8 @@ export type ServerMessage =
       text: string;
       clientMessageId?: string;
       userMessageUuid?: string;
+      isCodexBridgeCommand?: boolean;
+      codexBridgeCommandId?: string;
       isSynthetic?: boolean;
       isMeta?: boolean;
       imageCount?: number;

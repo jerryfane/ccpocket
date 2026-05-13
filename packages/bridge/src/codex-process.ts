@@ -5,11 +5,20 @@ import { join } from "node:path";
 import { rm, writeFile } from "node:fs/promises";
 import type { ServerMessage, ProcessStatus } from "./parser.js";
 import {
+  codexBridgeSlashCommandNames,
+  parseCodexBridgeSlashCommand,
+  type CodexBridgeSlashCommand,
+} from "./codex-slash-commands.js";
+import {
   createCodexTransport,
   buildCodexSpawnSpec,
   type CodexTransport,
 } from "./codex-transport.js";
-import { codexCliJoinTarget } from "./codex-app-server-config.js";
+import {
+  codexCliJoinTarget,
+  readCodexAppServerMode,
+  resolveCodexSharedAppServerUrl,
+} from "./codex-app-server-config.js";
 import { resolvePlatformPath } from "./path-utils.js";
 
 export { buildCodexSpawnSpec };
@@ -185,6 +194,23 @@ interface CodexModelListResponse {
   nextCursor?: unknown;
 }
 
+interface CodexThreadGoal {
+  objective: string;
+  status: string;
+  tokenBudget: number | null;
+  tokensUsed: number;
+  timeUsedSeconds: number;
+}
+
+interface CodexExperimentalFeature {
+  name: string;
+  stage: string;
+  displayName: string | null;
+  description: string | null;
+  enabled: boolean;
+  defaultEnabled: boolean;
+}
+
 export class CodexProcess extends EventEmitter<CodexProcessEvents> {
   private transport: CodexTransport | null = null;
   private _status: ProcessStatus = "starting";
@@ -209,6 +235,7 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
   private _skills: CodexSkillMetadata[] = [];
   /** Full app metadata from the last `app/list` response. */
   private _apps: CodexAppMetadata[] = [];
+  private _goalRpcSupported = false;
   /** Project path stored for re-fetching skills on `skills/changed`. */
   private _projectPath: string | null = null;
   /** Prevent redundant completion fetch storms from repeated change notifications. */
@@ -352,6 +379,219 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
    */
   async archiveThread(threadId: string): Promise<void> {
     await this.request("thread/archive", { threadId });
+  }
+
+  async handleBridgeSlashCommand(
+    text: string,
+    codexBridgeCommandId?: string,
+  ): Promise<boolean> {
+    const command = parseCodexBridgeSlashCommand(text);
+    if (!command) return false;
+
+    await this.executeBridgeSlashCommand(command, codexBridgeCommandId);
+    return true;
+  }
+
+  canHandleBridgeSlashCommand(text: string): boolean {
+    const command = parseCodexBridgeSlashCommand(text);
+    if (!command) return false;
+    return command.type !== "goal" || this._goalRpcSupported;
+  }
+
+  emitAssistantText(
+    text: string,
+    options?: { codexBridgeCommandId?: string },
+  ): void {
+    this.lastResultText = text;
+    this.emitMessage({
+      type: "assistant",
+      message: {
+        id: randomUUID(),
+        role: "assistant",
+        content: [{ type: "text", text }],
+        model: this.getMessageModel(),
+      },
+      ...(options?.codexBridgeCommandId
+        ? {
+            isCodexBridgeCommand: true,
+            codexBridgeCommandId: options.codexBridgeCommandId,
+          }
+        : {}),
+    });
+  }
+
+  private async executeBridgeSlashCommand(
+    command: CodexBridgeSlashCommand,
+    codexBridgeCommandId?: string,
+  ): Promise<void> {
+    try {
+      switch (command.type) {
+        case "invalid":
+          this.emitAssistantText(command.message, { codexBridgeCommandId });
+          return;
+        case "resume":
+          this.emitResumeHelp(codexBridgeCommandId);
+          return;
+        case "goal":
+          await this.executeGoalSlashCommand(command, codexBridgeCommandId);
+          return;
+        case "experimental":
+          await this.executeExperimentalSlashCommand(
+            command,
+            codexBridgeCommandId,
+          );
+          return;
+      }
+    } catch (err) {
+      this.emitAssistantText(this.formatBridgeSlashCommandError(command, err), {
+        codexBridgeCommandId,
+      });
+    }
+  }
+
+  private async executeGoalSlashCommand(
+    command: Extract<CodexBridgeSlashCommand, { type: "goal" }>,
+    codexBridgeCommandId?: string,
+  ): Promise<void> {
+    if (!this._threadId) {
+      this.emitAssistantText("No active Codex thread is available yet.", {
+        codexBridgeCommandId,
+      });
+      return;
+    }
+
+    switch (command.action) {
+      case "show": {
+        const goal = await this.getGoal();
+        this.emitAssistantText(formatGoalDisplay(goal), {
+          codexBridgeCommandId,
+        });
+        return;
+      }
+      case "set": {
+        const goal = await this.setGoal({ objective: command.objective });
+        this.emitAssistantText(formatGoalMutation("Goal set", goal), {
+          codexBridgeCommandId,
+        });
+        return;
+      }
+      case "pause": {
+        const goal = await this.setGoal({ status: "paused" });
+        this.emitAssistantText(formatGoalMutation("Goal paused", goal), {
+          codexBridgeCommandId,
+        });
+        return;
+      }
+      case "resume": {
+        const goal = await this.setGoal({ status: "active" });
+        this.emitAssistantText(formatGoalMutation("Goal resumed", goal), {
+          codexBridgeCommandId,
+        });
+        return;
+      }
+      case "clear": {
+        await this.clearGoal();
+        this.emitAssistantText("Goal cleared.", { codexBridgeCommandId });
+        return;
+      }
+    }
+  }
+
+  private async getGoal(): Promise<CodexThreadGoal | null> {
+    const response = await this.request("thread/goal/get", {
+      threadId: this._threadId,
+    });
+    return readGoalResponse(response, "goal", true);
+  }
+
+  private async setGoal(params: {
+    objective?: string;
+    status?: "active" | "paused";
+  }): Promise<CodexThreadGoal | null> {
+    const response = await this.request("thread/goal/set", {
+      threadId: this._threadId,
+      ...params,
+    });
+    return readGoalResponse(response, "goal", false);
+  }
+
+  private async clearGoal(): Promise<void> {
+    await this.request("thread/goal/clear", { threadId: this._threadId });
+  }
+
+  private async executeExperimentalSlashCommand(
+    command: Extract<CodexBridgeSlashCommand, { type: "experimental" }>,
+    codexBridgeCommandId?: string,
+  ): Promise<void> {
+    switch (command.action) {
+      case "list": {
+        const features = await this.listExperimentalFeatures();
+        this.emitAssistantText(formatExperimentalFeatureList(features), {
+          codexBridgeCommandId,
+        });
+        return;
+      }
+      case "set": {
+        await this.setExperimentalFeatureEnablement(
+          command.feature,
+          command.enabled,
+        );
+        this.emitAssistantText(
+          `Experimental feature '${command.feature}' ${command.enabled ? "enabled" : "disabled"}.`,
+          { codexBridgeCommandId },
+        );
+        return;
+      }
+    }
+  }
+
+  private async listExperimentalFeatures(): Promise<CodexExperimentalFeature[]> {
+    const features: CodexExperimentalFeature[] = [];
+    let cursor: string | null = null;
+
+    do {
+      const response = await this.request("experimentalFeature/list", {
+        cursor,
+        limit: 100,
+      });
+      const page = readExperimentalFeatureListResponse(response);
+      features.push(...page.data);
+      cursor = page.nextCursor;
+    } while (cursor);
+
+    return features;
+  }
+
+  private async setExperimentalFeatureEnablement(
+    feature: string,
+    enabled: boolean,
+  ): Promise<void> {
+    await this.request("experimentalFeature/enablement/set", {
+      enablement: { [feature]: enabled },
+    });
+  }
+
+  private emitResumeHelp(codexBridgeCommandId?: string): void {
+    const mode = readCodexAppServerMode();
+    const remoteUrl = resolveCodexSharedAppServerUrl(mode);
+    const command = remoteUrl
+      ? `codex resume --all --remote ${remoteUrl}`
+      : "codex resume --all --remote <codex-app-server-url>";
+    this.emitAssistantText(
+      `Use the ccpocket session list to resume an existing Codex session. For terminal handoff, run: ${command}`,
+      { codexBridgeCommandId },
+    );
+  }
+
+  private formatBridgeSlashCommandError(
+    command: CodexBridgeSlashCommand,
+    err: unknown,
+  ): string {
+    if (isUnsupportedRpcError(err)) {
+      return `This Codex app-server does not support ${bridgeSlashCommandName(command)} yet. Update Codex and try again.`;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return `Could not run ${bridgeSlashCommandName(command)}: ${message}`;
   }
 
   async readThread(
@@ -551,6 +791,7 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
     this.pendingPlanCompletion = null;
     this._pendingPlanInput = null;
     this._projectPath = projectPath;
+    this._goalRpcSupported = false;
   }
 
   private launchAppServer(
@@ -1314,26 +1555,19 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
             setTimeout(() => resolve(null), TIMEOUT_MS),
           ),
         ]) as Promise<T | null>;
-      const skillsResult = (await Promise.race([
-        this.request("skills/list", { cwds: [projectPath] }),
-        new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), TIMEOUT_MS),
-        ),
-      ])) as { data?: Array<{ cwd: string; skills: SkillRaw[] }> } | null;
-      const appsResult = (await Promise.race([
-        this.request("app/list", {
-          cursor: null,
-          limit: 100,
-          threadId: this._threadId ?? undefined,
-          forceRefetch: false,
-        }),
-        new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), TIMEOUT_MS),
-        ),
-      ])) as { data?: AppRaw[] } | null;
+      const skillsResult = await requestOrNull<{
+        data?: Array<{ cwd: string; skills: SkillRaw[] }>;
+      }>("skills/list", { cwds: [projectPath] });
+      const appsResult = await requestOrNull<{ data?: AppRaw[] }>("app/list", {
+        cursor: null,
+        limit: 100,
+        threadId: this._threadId ?? undefined,
+        forceRefetch: false,
+      });
       const pluginsResult = await requestOrNull<{
         marketplaces?: PluginMarketplaceRaw[];
       }>("plugin/list", { cwds: [projectPath] });
+      const goalRpcSupported = await this.detectGoalRpcSupport(TIMEOUT_MS);
       const optionalString = (value: unknown): string | undefined =>
         typeof value === "string" ? value : undefined;
       const optionalFirstString = (value: unknown): string | undefined => {
@@ -1402,8 +1636,12 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
         }
       }
       const plugins = pluginMetadata.map((plugin) => plugin.name);
+      const slashCommands = codexBridgeSlashCommandNames({
+        goal: goalRpcSupported,
+      });
       if (this.stopped) return;
       const signature = JSON.stringify({
+        slashCommands,
         skills,
         skillMetadata,
         apps: appMetadata.map((app) => app.id),
@@ -1416,6 +1654,7 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
       }
       this._lastCompletionEntitiesSignature = signature;
       if (
+        slashCommands.length > 0 ||
         skills.length > 0 ||
         appMetadata.length > 0 ||
         pluginMetadata.length > 0
@@ -1426,6 +1665,7 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
         this.emitMessage({
           type: "system",
           subtype: "supported_commands",
+          slashCommands,
           skills,
           skillMetadata,
           apps: appMetadata.map((app) => app.id),
@@ -1439,6 +1679,24 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
         `[codex-process] completion entity fetch failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+  }
+
+  private async detectGoalRpcSupport(timeoutMs: number): Promise<boolean> {
+    if (!this._threadId) {
+      this._goalRpcSupported = false;
+      return false;
+    }
+
+    const supported = await Promise.race([
+      this.request("thread/goal/get", { threadId: this._threadId })
+        .then(() => true)
+        .catch((err) => !isUnsupportedRpcError(err)),
+      new Promise<boolean>((resolve) =>
+        setTimeout(() => resolve(false), timeoutMs),
+      ),
+    ]);
+    this._goalRpcSupported = supported;
+    return supported;
   }
 
   private async runInputLoop(options?: CodexStartOptions): Promise<void> {
@@ -3704,6 +3962,119 @@ function normalizePlanStatus(raw: unknown): string {
     case "pending":
     default:
       return "pending";
+  }
+}
+
+function readGoalResponse(
+  response: unknown,
+  field: string,
+  nullable: boolean,
+): CodexThreadGoal | null {
+  const record = asRecord(response);
+  const goal = record?.[field];
+  if (goal == null && nullable) return null;
+  return normalizeGoal(goal);
+}
+
+function normalizeGoal(value: unknown): CodexThreadGoal | null {
+  const record = asRecord(value);
+  if (!record || typeof record.objective !== "string") return null;
+  return {
+    objective: record.objective,
+    status: typeof record.status === "string" ? record.status : "active",
+    tokenBudget:
+      typeof record.tokenBudget === "number" ? record.tokenBudget : null,
+    tokensUsed: typeof record.tokensUsed === "number" ? record.tokensUsed : 0,
+    timeUsedSeconds:
+      typeof record.timeUsedSeconds === "number" ? record.timeUsedSeconds : 0,
+  };
+}
+
+function formatGoalDisplay(goal: CodexThreadGoal | null): string {
+  if (!goal) return "No active goal.";
+  const budget =
+    goal.tokenBudget == null
+      ? ""
+      : `\nBudget: ${goal.tokensUsed}/${goal.tokenBudget} tokens`;
+  const time =
+    goal.timeUsedSeconds > 0 ? `\nElapsed: ${goal.timeUsedSeconds}s` : "";
+  return `Goal: ${goal.objective}\nStatus: ${goal.status}${budget}${time}`;
+}
+
+function formatGoalMutation(
+  prefix: string,
+  goal: CodexThreadGoal | null,
+): string {
+  if (!goal) return `${prefix}.`;
+  return `${prefix}: ${goal.objective}\nStatus: ${goal.status}`;
+}
+
+function readExperimentalFeatureListResponse(response: unknown): {
+  data: CodexExperimentalFeature[];
+  nextCursor: string | null;
+} {
+  const record = asRecord(response);
+  const data = Array.isArray(record?.data)
+    ? record.data.map(normalizeExperimentalFeature).filter((value) => !!value)
+    : [];
+  const nextCursor =
+    typeof record?.nextCursor === "string" ? record.nextCursor : null;
+  return { data, nextCursor };
+}
+
+function normalizeExperimentalFeature(
+  value: unknown,
+): CodexExperimentalFeature | null {
+  const record = asRecord(value);
+  if (!record || typeof record.name !== "string") return null;
+  return {
+    name: record.name,
+    stage: typeof record.stage === "string" ? record.stage : "beta",
+    displayName:
+      typeof record.displayName === "string" ? record.displayName : null,
+    description:
+      typeof record.description === "string" ? record.description : null,
+    enabled: record.enabled === true,
+    defaultEnabled: record.defaultEnabled === true,
+  };
+}
+
+function formatExperimentalFeatureList(
+  features: CodexExperimentalFeature[],
+): string {
+  if (features.length === 0) return "No experimental features found.";
+  const lines = features
+    .map((feature) => {
+      const state = feature.enabled ? "on" : "off";
+      const label = feature.displayName
+        ? `${feature.name} (${feature.displayName})`
+        : feature.name;
+      return `- ${label}: ${state} [${feature.stage}]`;
+    })
+    .join("\n");
+  return `Experimental features:\n${lines}`;
+}
+
+function isUnsupportedRpcError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const message = err.message.toLowerCase();
+  return (
+    message.includes("method not found") ||
+    message.includes("unknown method") ||
+    message.includes("unsupported")
+  );
+}
+
+function bridgeSlashCommandName(command: CodexBridgeSlashCommand): string {
+  switch (command.type) {
+    case "goal":
+      return "/goal";
+    case "experimental":
+      return "/experimental";
+    case "resume":
+      return "/resume";
+    case "invalid":
+      return `/${command.command}`;
   }
 }
 

@@ -56,7 +56,10 @@ class ChatSessionCubit extends Cubit<ChatSessionState> {
   bool get isCodex => provider == Provider.codex;
 
   String _nextOptimisticCodexUserTurnUuid() {
-    final userTurnCount = state.entries.whereType<UserChatEntry>().length;
+    final userTurnCount = state.entries
+        .whereType<UserChatEntry>()
+        .where((entry) => !entry.isCodexBridgeCommand)
+        .length;
     return 'codex:user-turn:${userTurnCount + 1}';
   }
 
@@ -296,6 +299,7 @@ class ChatSessionCubit extends Cubit<ChatSessionState> {
           entry.text,
           sessionId: entry.sessionId,
           clientMessageId: entry.clientMessageId,
+          isCodexBridgeCommand: entry.isCodexBridgeCommand,
           imageBytesList: entry.imageBytesList,
           imageUrls: entry.imageUrls,
           imageCount: entry.imageCount,
@@ -323,6 +327,7 @@ class ChatSessionCubit extends Cubit<ChatSessionState> {
             e.text,
             sessionId: e.sessionId,
             clientMessageId: e.clientMessageId,
+            isCodexBridgeCommand: e.isCodexBridgeCommand,
             imageBytesList: e.imageBytesList,
             imageUrls: e.imageUrls,
             imageCount: e.imageCount,
@@ -352,6 +357,31 @@ class ChatSessionCubit extends Cubit<ChatSessionState> {
                     e.text == text))) {
           if (e.messageUuid != uuid) {
             e.messageUuid = uuid;
+            didModifyEntries = true;
+          }
+          break;
+        }
+      }
+    }
+
+    if (update.clearUserUuidClientMessageId != null) {
+      final clientMessageId = update.clearUserUuidClientMessageId!;
+      for (int i = entries.length - 1; i >= 0; i--) {
+        final e = entries[i];
+        if (e is UserChatEntry && e.clientMessageId == clientMessageId) {
+          if (e.messageUuid != null || !e.isCodexBridgeCommand) {
+            entries = [...entries];
+            entries[i] = UserChatEntry(
+              e.text,
+              sessionId: e.sessionId,
+              clientMessageId: e.clientMessageId,
+              isCodexBridgeCommand: true,
+              imageBytesList: e.imageBytesList,
+              imageUrls: e.imageUrls,
+              imageCount: e.imageCount,
+              status: e.status,
+              timestamp: e.timestamp,
+            );
             didModifyEntries = true;
           }
           break;
@@ -408,6 +438,7 @@ class ChatSessionCubit extends Cubit<ChatSessionState> {
               e.text,
               sessionId: e.sessionId,
               clientMessageId: e.clientMessageId,
+              isCodexBridgeCommand: e.isCodexBridgeCommand,
               imageBytesList: needsImages
                   ? existing.imageBytesList
                   : e.imageBytesList,
@@ -902,13 +933,17 @@ class ChatSessionCubit extends Cubit<ChatSessionState> {
         existing.text.isNotEmpty ? existing.text : incoming.text,
         sessionId: existing.sessionId ?? incoming.sessionId,
         clientMessageId: existing.clientMessageId ?? incoming.clientMessageId,
+        isCodexBridgeCommand:
+            existing.isCodexBridgeCommand || incoming.isCodexBridgeCommand,
         imageBytesList: imageBytes,
         imageUrls: imageUrls,
         imageCount: imageCount,
         status: incoming.status == MessageStatus.sent
             ? MessageStatus.sent
             : existing.status,
-        messageUuid: existing.messageUuid ?? incoming.messageUuid,
+        messageUuid: incoming.isCodexBridgeCommand
+            ? incoming.messageUuid
+            : existing.messageUuid ?? incoming.messageUuid,
         timestamp: existing.timestamp,
       );
     }
@@ -1614,6 +1649,7 @@ class ChatSessionCubit extends Cubit<ChatSessionState> {
               entry.text,
               sessionId: retrySessionId,
               clientMessageId: clientMessageId,
+              isCodexBridgeCommand: entry.isCodexBridgeCommand,
               imageBytesList: entry.imageBytesList,
               imageUrls: entry.imageUrls,
               imageCount: entry.imageCount,

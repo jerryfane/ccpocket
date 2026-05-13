@@ -18,6 +18,10 @@ import {
   type RewindFilesResult,
 } from "./sdk-process.js";
 import { CodexProcess, type CodexStartOptions } from "./codex-process.js";
+import {
+  isBridgeHandledCodexUserInput,
+  isCodexBridgeAssistantReply,
+} from "./codex-slash-commands.js";
 import type {
   ServerMessage,
   ProcessStatus,
@@ -110,7 +114,9 @@ export type HistoryDeltaResult =
     };
 
 export interface QueuedCodexInput extends QueuedInputItem {
+  clientMessageId?: string;
   userMessageUuid?: string;
+  imageId?: string;
   images?: Array<{
     base64: string;
     mimeType: string;
@@ -205,6 +211,22 @@ function sanitizeCodexModel(model: unknown): string | undefined {
   return normalized;
 }
 
+function removeCodexBridgeAssistantReply(
+  session: SessionInfo,
+  command: ServerMessage,
+): void {
+  const commandId =
+    command.type === "user_input" ? command.codexBridgeCommandId : undefined;
+  const replyIndex = session.history.findIndex((message) => {
+    if (!isCodexBridgeAssistantReply(message)) return false;
+    if (!commandId) return true;
+    return message.codexBridgeCommandId === commandId;
+  });
+  if (replyIndex < 0) return;
+  session.history.splice(replyIndex, 1);
+  session.historyEntries.splice(replyIndex, 1);
+}
+
 function publicQueuedInput(item?: QueuedCodexInput): QueuedInputItem | undefined {
   if (!item) return undefined;
   return {
@@ -218,6 +240,20 @@ function publicQueuedInput(item?: QueuedCodexInput): QueuedInputItem | undefined
   };
 }
 
+type CommandCacheValue = {
+  slashCommands: string[];
+  skills: string[];
+  skillMetadata?: Array<Record<string, unknown>>;
+  apps: string[];
+  appMetadata?: Array<Record<string, unknown>>;
+  plugins: string[];
+  pluginMetadata?: Array<Record<string, unknown>>;
+};
+
+function commandCacheKey(projectPath: string, provider: Provider): string {
+  return `${provider}\0${projectPath}`;
+}
+
 export class SessionManager {
   private sessions = new Map<string, SessionInfo>();
   private onMessage: (sessionId: string, msg: ServerMessage) => void;
@@ -227,19 +263,8 @@ export class SessionManager {
   private worktreeStore: WorktreeStore | null;
   private onSessionUpdated: SessionUpdatedCallback | null;
 
-  /** Cache slash commands per project path for early loading on subsequent sessions. */
-  private commandCache = new Map<
-    string,
-    {
-      slashCommands: string[];
-      skills: string[];
-      skillMetadata?: Array<Record<string, unknown>>;
-      apps: string[];
-      appMetadata?: Array<Record<string, unknown>>;
-      plugins: string[];
-      pluginMetadata?: Array<Record<string, unknown>>;
-    }
-  >();
+  /** Cache slash commands per provider/project for early loading on later sessions. */
+  private commandCache = new Map<string, CommandCacheValue>();
 
   constructor(
     onMessage: (sessionId: string, msg: ServerMessage) => void,
@@ -351,31 +376,31 @@ export class SessionManager {
             msg.plugins ||
             msg.pluginMetadata)
         ) {
-          this.commandCache.set(projectPath, {
+          const cacheKey = commandCacheKey(projectPath, effectiveProvider);
+          const existingCache = this.commandCache.get(cacheKey);
+          this.commandCache.set(cacheKey, {
             slashCommands:
               msg.slashCommands ??
-              this.commandCache.get(projectPath)?.slashCommands ??
+              existingCache?.slashCommands ??
               [],
-            skills:
-              msg.skills ?? this.commandCache.get(projectPath)?.skills ?? [],
+            skills: msg.skills ?? existingCache?.skills ?? [],
             skillMetadata:
               (msg.skillMetadata as
                 | Array<Record<string, unknown>>
                 | undefined) ??
-              this.commandCache.get(projectPath)?.skillMetadata,
-            apps: msg.apps ?? this.commandCache.get(projectPath)?.apps ?? [],
+              existingCache?.skillMetadata,
+            apps: msg.apps ?? existingCache?.apps ?? [],
             appMetadata:
               (msg.appMetadata as
                 | Array<Record<string, unknown>>
                 | undefined) ??
-              this.commandCache.get(projectPath)?.appMetadata,
-            plugins:
-              msg.plugins ?? this.commandCache.get(projectPath)?.plugins ?? [],
+              existingCache?.appMetadata,
+            plugins: msg.plugins ?? existingCache?.plugins ?? [],
             pluginMetadata:
               (msg.pluginMetadata as
                 | Array<Record<string, unknown>>
                 | undefined) ??
-              this.commandCache.get(projectPath)?.pluginMetadata,
+              existingCache?.pluginMetadata,
           });
         }
 
@@ -700,12 +725,47 @@ export class SessionManager {
     }
 
     const deltaEntries = entries.filter((entry) => entry.seq > sinceSeq);
+    if (this.historyDeltaCrossesSequenceGap(entries, deltaEntries, sinceSeq)) {
+      return {
+        kind: "snapshot",
+        fromSeq: firstSeq,
+        toSeq,
+        entries: [...entries],
+        reason: "compacted",
+      };
+    }
     return {
       kind: "delta",
       fromSeq: deltaEntries[0]?.seq ?? toSeq + 1,
       toSeq,
       entries: deltaEntries,
     };
+  }
+
+  private historyDeltaCrossesSequenceGap(
+    entries: HistoryEntry[],
+    deltaEntries: HistoryEntry[],
+    sinceSeq: number,
+  ): boolean {
+    const firstSeq = entries[0]?.seq;
+    const lastSeq = entries.at(-1)?.seq;
+    if (
+      firstSeq !== undefined &&
+      lastSeq !== undefined &&
+      sinceSeq >= firstSeq &&
+      sinceSeq <= lastSeq &&
+      !entries.some((entry) => entry.seq === sinceSeq)
+    ) {
+      return true;
+    }
+
+    if (deltaEntries.length === 0) return false;
+    let expectedSeq = Math.max(sinceSeq + 1, firstSeq ?? sinceSeq + 1);
+    for (const entry of deltaEntries) {
+      if (entry.seq !== expectedSeq) return true;
+      expectedSeq = entry.seq + 1;
+    }
+    return false;
   }
 
   list(): SessionSummary[] {
@@ -800,6 +860,13 @@ export class SessionManager {
     session.historyEntries.push(entry);
     this.trimHistory(session);
     return entry;
+  }
+
+  private emitHistoryEntry(session: SessionInfo, entry: HistoryEntry): void {
+    this.onMessage(session.id, {
+      ...entry.message,
+      historySeq: entry.seq,
+    } as ServerMessage & { historySeq: number });
   }
 
   private mergeUserInputIntoHistory(
@@ -1005,11 +1072,16 @@ export class SessionManager {
 
     for (const message of session.history) {
       if (message.type !== "user_input") continue;
+      if (message.isMeta === true) continue;
+      if (isBridgeHandledCodexUserInput(message)) continue;
       observe(
         "userMessageUuid" in message ? message.userMessageUuid : undefined,
       );
     }
-    if (session.codexQueuedInput) {
+    if (
+      session.codexQueuedInput &&
+      !this.isPlainBridgeSlashCommand(session, session.codexQueuedInput)
+    ) {
       observe(session.codexQueuedInput.userMessageUuid);
     }
     return codexUserTurnUuid(Math.max(maxOrdinal, userTurnCount) + 1);
@@ -1021,8 +1093,11 @@ export class SessionManager {
       // mobile client renders history snapshots directly; preferentially
       // preserving user_input/system entries makes long sessions degrade into
       // a run of user bubbles after compaction.
-      session.history.shift();
+      const removed = session.history.shift();
       session.historyEntries.shift();
+      if (removed && isBridgeHandledCodexUserInput(removed)) {
+        removeCodexBridgeAssistantReply(session, removed);
+      }
     }
 
     session.historyLowWatermark =
@@ -1172,13 +1247,19 @@ export class SessionManager {
     if (!session || session.provider !== "codex") return false;
     const current = session.codexQueuedInput;
     if (!current || current.itemId !== itemId) return false;
-    session.codexQueuedInput = {
+    const updated: QueuedCodexInput = {
       ...current,
       text,
       updatedAt: new Date().toISOString(),
       skills: options?.skills,
       mentions: options?.mentions,
     };
+    if (this.isPlainBridgeSlashCommand(session, updated)) {
+      delete updated.userMessageUuid;
+    } else {
+      updated.userMessageUuid ??= this.nextCodexUserTurnUuid(session);
+    }
+    session.codexQueuedInput = updated;
     session.lastActivityAt = new Date();
     this.broadcastCodexQueue(session);
     return true;
@@ -1212,6 +1293,32 @@ export class SessionManager {
       return { ok: false, error: "No active Codex process." };
     }
 
+    if (this.isPlainBridgeSlashCommand(session, queued)) {
+      session.codexQueuedInput = undefined;
+      session.lastActivityAt = new Date();
+      this.broadcastCodexQueue(session);
+
+      const userMsg = this.buildQueuedUserInputMessage(session, queued);
+      const userEntry = this.appendHistoryToSession(session, userMsg);
+      this.emitHistoryEntry(session, userEntry);
+
+      try {
+        const handled = await session.process.handleBridgeSlashCommand(
+          queued.text,
+          queued.clientMessageId ?? queued.itemId,
+        );
+        if (!handled) {
+          this.sendQueuedCodexInput(session, queued);
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      return { ok: true };
+    }
+
     try {
       await session.process.steerInputStructured(queued.text, {
         images: queued.images,
@@ -1229,10 +1336,10 @@ export class SessionManager {
     session.lastActivityAt = new Date();
     this.broadcastCodexQueue(session);
 
-    const userMsg = this.buildQueuedUserInputMessage(queued);
-    this.appendHistoryToSession(session, userMsg);
+    const userMsg = this.buildQueuedUserInputMessage(session, queued);
+    const userEntry = this.appendHistoryToSession(session, userMsg);
     this.markPendingCodexUserEcho(session, userMsg);
-    this.onMessage(session.id, userMsg);
+    this.emitHistoryEntry(session, userEntry);
     return { ok: true };
   }
 
@@ -1255,23 +1362,74 @@ export class SessionManager {
     session.codexQueuedInput = undefined;
     this.broadcastCodexQueue(session);
 
-    const userMsg = this.buildQueuedUserInputMessage(queued);
-    this.appendHistoryToSession(session, userMsg);
+    const userMsg = this.buildQueuedUserInputMessage(session, queued);
+    const userEntry = this.appendHistoryToSession(session, userMsg);
     this.markPendingCodexUserEcho(session, userMsg);
-    this.onMessage(session.id, userMsg);
+    this.emitHistoryEntry(session, userEntry);
 
-    session.process.sendInputStructured(queued.text, {
+    if (this.isPlainBridgeSlashCommand(session, queued)) {
+      void session.process
+        .handleBridgeSlashCommand(
+          queued.text,
+          queued.clientMessageId ?? queued.itemId,
+        )
+        .then((handled) => {
+          if (!handled) this.sendQueuedCodexInput(session, queued);
+        })
+        .catch((err) => {
+          console.error(
+            `[session] Failed to handle queued Codex slash command:`,
+            err,
+          );
+          this.sendQueuedCodexInput(session, queued);
+        });
+      return;
+    }
+
+    this.sendQueuedCodexInput(session, queued);
+  }
+
+  private isPlainBridgeSlashCommand(
+    session: SessionInfo,
+    queued: QueuedCodexInput,
+  ): boolean {
+    return (
+      session.process instanceof CodexProcess &&
+      session.process.canHandleBridgeSlashCommand(queued.text) &&
+      !queued.imageId &&
+      !queued.imageCount &&
+      !queued.images?.length &&
+      !queued.skills?.length &&
+      !queued.mentions?.length
+    );
+  }
+
+  private sendQueuedCodexInput(
+    session: SessionInfo,
+    queued: QueuedCodexInput,
+  ): void {
+    (session.process as CodexProcess).sendInputStructured(queued.text, {
       images: queued.images,
       skills: queued.skills,
       mentions: queued.mentions,
     });
   }
 
-  private buildQueuedUserInputMessage(queued: QueuedCodexInput): ServerMessage {
+  private buildQueuedUserInputMessage(
+    session: SessionInfo,
+    queued: QueuedCodexInput,
+  ): ServerMessage {
     return {
       type: "user_input",
       text: queued.text,
+      ...(queued.clientMessageId ? { clientMessageId: queued.clientMessageId } : {}),
       ...(queued.userMessageUuid ? { userMessageUuid: queued.userMessageUuid } : {}),
+      ...(this.isPlainBridgeSlashCommand(session, queued)
+        ? {
+            isCodexBridgeCommand: true,
+            codexBridgeCommandId: queued.clientMessageId ?? queued.itemId,
+          }
+        : {}),
       timestamp: new Date().toISOString(),
       ...(queued.imageCount ? { imageCount: queued.imageCount } : {}),
       ...(queued.imageRefs ? { images: queued.imageRefs } : {}),
@@ -1280,18 +1438,9 @@ export class SessionManager {
 
   getCachedCommands(
     projectPath: string,
-  ):
-    | {
-        slashCommands: string[];
-        skills: string[];
-        skillMetadata?: Array<Record<string, unknown>>;
-        apps: string[];
-        appMetadata?: Array<Record<string, unknown>>;
-        plugins: string[];
-        pluginMetadata?: Array<Record<string, unknown>>;
-      }
-    | undefined {
-    return this.commandCache.get(projectPath);
+    provider: Provider,
+  ): CommandCacheValue | undefined {
+    return this.commandCache.get(commandCacheKey(projectPath, provider));
   }
 
   /** Get worktree store for external use (e.g., resume_session in websocket.ts). */
@@ -1501,6 +1650,7 @@ export class SessionManager {
     for (const msg of session.history) {
       if (
         msg.type === "user_input" &&
+        !isBridgeHandledCodexUserInput(msg) &&
         !(
           "userMessageUuid" in msg &&
           (msg as Record<string, unknown>).userMessageUuid
