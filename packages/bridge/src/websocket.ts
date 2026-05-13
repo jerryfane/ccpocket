@@ -18,7 +18,11 @@ import {
   type CodexStartOptions,
   type CodexThreadSummary,
 } from "./codex-process.js";
-import { isCodexBridgeSlashCommandCandidate } from "./codex-slash-commands.js";
+import {
+  isBridgeHandledCodexUserInput,
+  isCodexBridgeAssistantReply,
+  isCodexBridgeSlashCommandCandidate,
+} from "./codex-slash-commands.js";
 import { stopManagedCodexAppServers } from "./codex-transport.js";
 import {
   parseClientMessage,
@@ -133,6 +137,15 @@ function parseCodexUserTurnOrdinal(uuid: string | undefined): number | null {
   return Number.isInteger(ordinal) && ordinal > 0 ? ordinal : null;
 }
 
+function hasLegacyBridgeCommandMarker(message: unknown): boolean {
+  return (
+    !!message &&
+    typeof message === "object" &&
+    (message as { isCodexBridgeCommand?: unknown }).isCodexBridgeCommand ===
+      true
+  );
+}
+
 function countCodexUserTurnsInSession(session: SessionInfo): number {
   let count = 0;
   let maxOrdinal = 0;
@@ -158,7 +171,7 @@ function countCodexUserTurnsInSession(session: SessionInfo): number {
   for (const message of session.history) {
     if (message.type === "user_input") {
       if (message.isMeta === true) continue;
-      if (message.isCodexBridgeCommand === true) continue;
+      if (isBridgeHandledCodexUserInput(message)) continue;
       observe(message.userMessageUuid);
     }
   }
@@ -220,7 +233,7 @@ function buildCodexHistoryPrefix(
   const appendPastMessage = (message: unknown): void => {
     if (reachedEnd || !message || typeof message !== "object") return;
     const item = message as SessionHistoryMessage;
-    if (item.isCodexBridgeCommand === true) return;
+    if (hasLegacyBridgeCommandMarker(item)) return;
     if (item.role === "user" && item.isMeta !== true) {
       userOrdinal += 1;
       if (userOrdinal > targetOrdinal) {
@@ -243,7 +256,7 @@ function buildCodexHistoryPrefix(
   for (const message of session.history) {
     if (message.type === "user_input") {
       if (message.isMeta === true) continue;
-      if (message.isCodexBridgeCommand === true) continue;
+      if (isBridgeHandledCodexUserInput(message)) continue;
       const userInput = message as typeof message & { timestamp?: string };
       userOrdinal += 1;
       if (userOrdinal > targetOrdinal) break;
@@ -254,12 +267,9 @@ function buildCodexHistoryPrefix(
         imageCount: userInput.imageCount,
         content: [{ type: "text", text: userInput.text }],
       });
-    } else if (
-      message.type === "assistant" &&
-      message.isCodexBridgeCommand !== true &&
-      userOrdinal > 0 &&
-      userOrdinal <= targetOrdinal
-    ) {
+    } else if (message.type === "assistant") {
+      if (isCodexBridgeAssistantReply(message)) continue;
+      if (!(userOrdinal > 0 && userOrdinal <= targetOrdinal)) continue;
       messages.push({
         role: "assistant",
         uuid: message.messageUuid,
@@ -269,6 +279,41 @@ function buildCodexHistoryPrefix(
   }
 
   return messages;
+}
+
+function stripCodexBridgeInternalFields(
+  msg: ServerMessage | Record<string, unknown>,
+): ServerMessage | Record<string, unknown> {
+  if (!msg || typeof msg !== "object") return msg;
+  const copy: Record<string, unknown> = { ...msg };
+  if (copy.type === "assistant") {
+    delete copy.isCodexBridgeCommand;
+    delete copy.codexBridgeCommandId;
+  } else if (copy.type === "user_input") {
+    delete copy.codexBridgeCommandId;
+  }
+  if (Array.isArray(copy.messages)) {
+    copy.messages = copy.messages.map((entry) =>
+      stripCodexBridgeInternalFieldsFromHistoryEntry(entry),
+    );
+  }
+  return copy as ServerMessage | Record<string, unknown>;
+}
+
+function stripCodexBridgeInternalFieldsFromHistoryEntry(
+  entry: unknown,
+): unknown {
+  if (!entry || typeof entry !== "object") return entry;
+  const record = entry as Record<string, unknown>;
+  if (record.message && typeof record.message === "object") {
+    return {
+      ...record,
+      message: stripCodexBridgeInternalFields(
+        record.message as Record<string, unknown>,
+      ),
+    };
+  }
+  return stripCodexBridgeInternalFields(record);
 }
 
 function countCodexHistoryUserTurns(messages: SessionHistoryMessage[]): number {
@@ -1461,7 +1506,7 @@ export class BridgeWebSocketServer {
           }
           const cached =
             provider === "claude"
-              ? this.sessionManager.getCachedCommands(projectPath)
+              ? this.sessionManager.getCachedCommands(projectPath, provider)
               : undefined;
           const {
             sessionId,
@@ -1774,10 +1819,13 @@ export class BridgeWebSocketServer {
           ...(session.provider === "codex" && !isPlainBridgeSlashCommand
             ? { userMessageUuid: nextCodexUserTurnUuid(session) }
             : {}),
-          ...(isPlainBridgeSlashCommand
-            ? { isCodexBridgeCommand: true }
-            : {}),
           ...(clientMessageId ? { clientMessageId } : {}),
+          ...(isPlainBridgeSlashCommand
+            ? {
+                isCodexBridgeCommand: true,
+                codexBridgeCommandId: clientMessageId ?? randomUUID(),
+              }
+            : {}),
           timestamp: new Date().toISOString(),
           ...(images.length > 0 ? { imageCount: images.length } : {}),
           ...(imageRefs ? { images: imageRefs } : {}),
@@ -1810,6 +1858,10 @@ export class BridgeWebSocketServer {
 
         // Codex input path
         if (session.provider === "codex") {
+          const codexBridgeCommandId =
+            userEntry?.message.type === "user_input"
+              ? userEntry.message.codexBridgeCommandId
+              : undefined;
           this.send(ws, {
             type: "input_ack",
             sessionId: session.id,
@@ -1820,7 +1872,10 @@ export class BridgeWebSocketServer {
           const codexProc = session.process as CodexProcess;
           if (
             isPlainBridgeSlashCommand &&
-            (await codexProc.handleBridgeSlashCommand(text))
+            (await codexProc.handleBridgeSlashCommand(
+              text,
+              codexBridgeCommandId,
+            ))
           ) {
             break;
           }
@@ -2926,6 +2981,7 @@ export class BridgeWebSocketServer {
           // in-memory history (MAX_HISTORY_PER_SESSION overflow).
           const cached = this.sessionManager.getCachedCommands(
             session.projectPath,
+            session.provider,
           );
           if (
             cached &&
@@ -3385,7 +3441,10 @@ export class BridgeWebSocketServer {
         }
 
         const claudeSessionId = sessionRefId;
-        const cached = this.sessionManager.getCachedCommands(resumeProjectPath);
+        const cached = this.sessionManager.getCachedCommands(
+          resumeProjectPath,
+          "claude",
+        );
 
         // Look up worktree mapping for this Claude session
         const wtMapping = this.worktreeStore.get(claudeSessionId);
@@ -5046,36 +5105,37 @@ export class BridgeWebSocketServer {
   }
 
   private broadcastSessionMessage(sessionId: string, msg: ServerMessage): void {
-    this.maybeSendPushNotification(sessionId, msg);
+    const outboundMsg = stripCodexBridgeInternalFields(msg) as ServerMessage;
+    this.maybeSendPushNotification(sessionId, outboundMsg);
     this.recordDebugEvent(sessionId, {
       direction: "outgoing",
       channel: "session",
-      type: msg.type,
-      detail: this.summarizeServerMessage(msg),
+      type: outboundMsg.type,
+      detail: this.summarizeServerMessage(outboundMsg),
     });
-    this.recordingStore?.record(sessionId, "outgoing", msg);
+    this.recordingStore?.record(sessionId, "outgoing", outboundMsg);
 
     // Update recording meta with claudeSessionId when it becomes available
     if (
-      (msg.type === "system" || msg.type === "result") &&
-      "sessionId" in msg &&
-      msg.sessionId
+      (outboundMsg.type === "system" || outboundMsg.type === "result") &&
+      "sessionId" in outboundMsg &&
+      outboundMsg.sessionId
     ) {
       const session = this.sessionManager.get(sessionId);
       if (session) {
         this.recordingStore?.saveMeta(sessionId, {
           bridgeSessionId: sessionId,
-          claudeSessionId: msg.sessionId as string,
+          claudeSessionId: outboundMsg.sessionId as string,
           projectPath: session.projectPath,
           createdAt: session.createdAt.toISOString(),
         });
       }
     }
     // Wrap the message with sessionId
-    const data = JSON.stringify({ ...msg, sessionId });
+    const data = JSON.stringify({ ...outboundMsg, sessionId });
     for (const client of this.wss.clients) {
       if (client.readyState === WebSocket.OPEN) {
-        if (!this.shouldSendToClient(client, msg)) continue;
+        if (!this.shouldSendToClient(client, outboundMsg)) continue;
         client.send(data);
       }
     }
@@ -5528,18 +5588,19 @@ export class BridgeWebSocketServer {
     ws: WebSocket,
     msg: ServerMessage | Record<string, unknown>,
   ): void {
-    if (!this.shouldSendToClient(ws, msg)) return;
-    const sessionId = this.extractSessionIdFromServerMessage(msg);
+    const outboundMsg = stripCodexBridgeInternalFields(msg);
+    if (!this.shouldSendToClient(ws, outboundMsg)) return;
+    const sessionId = this.extractSessionIdFromServerMessage(outboundMsg);
     if (sessionId) {
       this.recordDebugEvent(sessionId, {
         direction: "outgoing",
         channel: "ws",
-        type: String(msg.type ?? "unknown"),
-        detail: this.summarizeOutboundMessage(msg),
+        type: String(outboundMsg.type ?? "unknown"),
+        detail: this.summarizeOutboundMessage(outboundMsg),
       });
     }
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(msg));
+      ws.send(JSON.stringify(outboundMsg));
     }
   }
 

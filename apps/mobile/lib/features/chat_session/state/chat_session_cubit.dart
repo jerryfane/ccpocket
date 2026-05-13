@@ -369,7 +369,7 @@ class ChatSessionCubit extends Cubit<ChatSessionState> {
       for (int i = entries.length - 1; i >= 0; i--) {
         final e = entries[i];
         if (e is UserChatEntry && e.clientMessageId == clientMessageId) {
-          if (e.messageUuid != null) {
+          if (e.messageUuid != null || !e.isCodexBridgeCommand) {
             entries = [...entries];
             entries[i] = UserChatEntry(
               e.text,
@@ -941,7 +941,9 @@ class ChatSessionCubit extends Cubit<ChatSessionState> {
         status: incoming.status == MessageStatus.sent
             ? MessageStatus.sent
             : existing.status,
-        messageUuid: existing.messageUuid ?? incoming.messageUuid,
+        messageUuid: incoming.isCodexBridgeCommand
+            ? incoming.messageUuid
+            : existing.messageUuid ?? incoming.messageUuid,
         timestamp: existing.timestamp,
       );
     }

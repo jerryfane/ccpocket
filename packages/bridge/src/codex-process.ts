@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { rm, writeFile } from "node:fs/promises";
 import type { ServerMessage, ProcessStatus } from "./parser.js";
 import {
+  codexBridgeSlashCommandNames,
   parseCodexBridgeSlashCommand,
   type CodexBridgeSlashCommand,
 } from "./codex-slash-commands.js";
@@ -264,7 +265,6 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
   private lastPlanItemText: string | null = null;
   /** Last assistant text message — used as `result` in completion notification. */
   private lastResultText: string | null = null;
-  private bridgeSlashCommandDepth = 0;
   private pendingPlanCompletion: {
     toolUseId: string;
     planText: string;
@@ -375,20 +375,21 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
     await this.request("thread/archive", { threadId });
   }
 
-  async handleBridgeSlashCommand(text: string): Promise<boolean> {
+  async handleBridgeSlashCommand(
+    text: string,
+    codexBridgeCommandId?: string,
+  ): Promise<boolean> {
     const command = parseCodexBridgeSlashCommand(text);
     if (!command) return false;
 
-    this.bridgeSlashCommandDepth += 1;
-    try {
-      await this.executeBridgeSlashCommand(command);
-    } finally {
-      this.bridgeSlashCommandDepth -= 1;
-    }
+    await this.executeBridgeSlashCommand(command, codexBridgeCommandId);
     return true;
   }
 
-  emitAssistantText(text: string): void {
+  emitAssistantText(
+    text: string,
+    options?: { codexBridgeCommandId?: string },
+  ): void {
     this.lastResultText = text;
     this.emitMessage({
       type: "assistant",
@@ -398,67 +399,87 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
         content: [{ type: "text", text }],
         model: this.getMessageModel(),
       },
-      ...(this.bridgeSlashCommandDepth > 0
-        ? { isCodexBridgeCommand: true }
+      ...(options?.codexBridgeCommandId
+        ? {
+            isCodexBridgeCommand: true,
+            codexBridgeCommandId: options.codexBridgeCommandId,
+          }
         : {}),
     });
   }
 
   private async executeBridgeSlashCommand(
     command: CodexBridgeSlashCommand,
+    codexBridgeCommandId?: string,
   ): Promise<void> {
     try {
       switch (command.type) {
         case "invalid":
-          this.emitAssistantText(command.message);
+          this.emitAssistantText(command.message, { codexBridgeCommandId });
           return;
         case "resume":
-          this.emitResumeHelp();
+          this.emitResumeHelp(codexBridgeCommandId);
           return;
         case "goal":
-          await this.executeGoalSlashCommand(command);
+          await this.executeGoalSlashCommand(command, codexBridgeCommandId);
           return;
         case "experimental":
-          await this.executeExperimentalSlashCommand(command);
+          await this.executeExperimentalSlashCommand(
+            command,
+            codexBridgeCommandId,
+          );
           return;
       }
     } catch (err) {
-      this.emitAssistantText(this.formatBridgeSlashCommandError(command, err));
+      this.emitAssistantText(this.formatBridgeSlashCommandError(command, err), {
+        codexBridgeCommandId,
+      });
     }
   }
 
   private async executeGoalSlashCommand(
     command: Extract<CodexBridgeSlashCommand, { type: "goal" }>,
+    codexBridgeCommandId?: string,
   ): Promise<void> {
     if (!this._threadId) {
-      this.emitAssistantText("No active Codex thread is available yet.");
+      this.emitAssistantText("No active Codex thread is available yet.", {
+        codexBridgeCommandId,
+      });
       return;
     }
 
     switch (command.action) {
       case "show": {
         const goal = await this.getGoal();
-        this.emitAssistantText(formatGoalDisplay(goal));
+        this.emitAssistantText(formatGoalDisplay(goal), {
+          codexBridgeCommandId,
+        });
         return;
       }
       case "set": {
         const goal = await this.setGoal({ objective: command.objective });
-        this.emitAssistantText(formatGoalMutation("Goal set", goal));
+        this.emitAssistantText(formatGoalMutation("Goal set", goal), {
+          codexBridgeCommandId,
+        });
         return;
       }
       case "pause": {
         const goal = await this.setGoal({ status: "paused" });
-        this.emitAssistantText(formatGoalMutation("Goal paused", goal));
+        this.emitAssistantText(formatGoalMutation("Goal paused", goal), {
+          codexBridgeCommandId,
+        });
         return;
       }
       case "resume": {
         const goal = await this.setGoal({ status: "active" });
-        this.emitAssistantText(formatGoalMutation("Goal resumed", goal));
+        this.emitAssistantText(formatGoalMutation("Goal resumed", goal), {
+          codexBridgeCommandId,
+        });
         return;
       }
       case "clear": {
         await this.clearGoal();
-        this.emitAssistantText("Goal cleared.");
+        this.emitAssistantText("Goal cleared.", { codexBridgeCommandId });
         return;
       }
     }
@@ -488,11 +509,14 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
 
   private async executeExperimentalSlashCommand(
     command: Extract<CodexBridgeSlashCommand, { type: "experimental" }>,
+    codexBridgeCommandId?: string,
   ): Promise<void> {
     switch (command.action) {
       case "list": {
         const features = await this.listExperimentalFeatures();
-        this.emitAssistantText(formatExperimentalFeatureList(features));
+        this.emitAssistantText(formatExperimentalFeatureList(features), {
+          codexBridgeCommandId,
+        });
         return;
       }
       case "set": {
@@ -502,6 +526,7 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
         );
         this.emitAssistantText(
           `Experimental feature '${command.feature}' ${command.enabled ? "enabled" : "disabled"}.`,
+          { codexBridgeCommandId },
         );
         return;
       }
@@ -534,13 +559,14 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
     });
   }
 
-  private emitResumeHelp(): void {
+  private emitResumeHelp(codexBridgeCommandId?: string): void {
     const remoteUrl = process.env.BRIDGE_CODEX_APP_SERVER_URL?.trim();
     const command = remoteUrl
       ? `codex resume --all --remote ${remoteUrl}`
       : "codex resume --all --remote <codex-app-server-url>";
     this.emitAssistantText(
       `Use the ccpocket session list to resume an existing Codex session. For terminal handoff, run: ${command}`,
+      { codexBridgeCommandId },
     );
   }
 
@@ -1513,23 +1539,15 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
             setTimeout(() => resolve(null), TIMEOUT_MS),
           ),
         ]) as Promise<T | null>;
-      const skillsResult = (await Promise.race([
-        this.request("skills/list", { cwds: [projectPath] }),
-        new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), TIMEOUT_MS),
-        ),
-      ])) as { data?: Array<{ cwd: string; skills: SkillRaw[] }> } | null;
-      const appsResult = (await Promise.race([
-        this.request("app/list", {
+      const skillsResult = await requestOrNull<{
+        data?: Array<{ cwd: string; skills: SkillRaw[] }>;
+      }>("skills/list", { cwds: [projectPath] });
+      const appsResult = await requestOrNull<{ data?: AppRaw[] }>("app/list", {
           cursor: null,
           limit: 100,
           threadId: this._threadId ?? undefined,
           forceRefetch: false,
-        }),
-        new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), TIMEOUT_MS),
-        ),
-      ])) as { data?: AppRaw[] } | null;
+      });
       const pluginsResult = await requestOrNull<{
         marketplaces?: PluginMarketplaceRaw[];
       }>("plugin/list", { cwds: [projectPath] });
@@ -1601,8 +1619,10 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
         }
       }
       const plugins = pluginMetadata.map((plugin) => plugin.name);
+      const slashCommands = codexBridgeSlashCommandNames();
       if (this.stopped) return;
       const signature = JSON.stringify({
+        slashCommands,
         skills,
         skillMetadata,
         apps: appMetadata.map((app) => app.id),
@@ -1615,6 +1635,7 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
       }
       this._lastCompletionEntitiesSignature = signature;
       if (
+        slashCommands.length > 0 ||
         skills.length > 0 ||
         appMetadata.length > 0 ||
         pluginMetadata.length > 0
@@ -1625,6 +1646,7 @@ export class CodexProcess extends EventEmitter<CodexProcessEvents> {
         this.emitMessage({
           type: "system",
           subtype: "supported_commands",
+          slashCommands,
           skills,
           skillMetadata,
           apps: appMetadata.map((app) => app.id),

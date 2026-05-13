@@ -139,28 +139,32 @@ vi.mock("./session.js", () => ({
         sendInputWithImage: vi.fn(),
         sendInputWithImages: vi.fn(() => false),
         steerInputStructured: vi.fn(async () => {}),
-        handleBridgeSlashCommand: vi.fn(async (input: string) => {
-          if (!/^\/(?:goal|experimental|resume)(?:\s|$)/.test(input.trim())) {
-            return false;
-          }
-          const text =
-            input.trim() === "/resume"
-              ? "Use the ccpocket session list, or run `codex resume --all --remote ws://127.0.0.1:8765` from a terminal."
-              : `Handled bridge command: ${input}`;
-          const assistant = {
-            type: "assistant",
-            isCodexBridgeCommand: true,
-            message: {
-              id: `assistant-${id}`,
-              role: "assistant",
-              content: [{ type: "text", text }],
-              model: "gpt-5.5",
-            },
-          };
-          this.appendHistory(id, assistant);
-          this.onMessage?.(id, assistant);
-          return true;
-        }),
+        handleBridgeSlashCommand: vi.fn(
+          async (input: string, codexBridgeCommandId?: string) => {
+            if (!/^\/(?:goal|experimental|resume)(?:\s|$)/.test(input.trim())) {
+              return false;
+            }
+            const text =
+              input.trim() === "/resume"
+                ? "Use the ccpocket session list, or run `codex resume --all --remote ws://127.0.0.1:8765` from a terminal."
+                : `Handled bridge command: ${input}`;
+            const assistant = {
+              type: "assistant",
+              ...(codexBridgeCommandId
+                ? { isCodexBridgeCommand: true, codexBridgeCommandId }
+                : {}),
+              message: {
+                id: `assistant-${id}`,
+                role: "assistant",
+                content: [{ type: "text", text }],
+                model: "gpt-5.5",
+              },
+            };
+            this.appendHistory(id, assistant);
+            this.onMessage?.(id, assistant);
+            return true;
+          },
+        ),
         approve: vi.fn(),
         approveAlways: vi.fn(),
         reject: vi.fn(),
@@ -2756,23 +2760,27 @@ describe("BridgeWebSocketServer resume/get_history flow", () => {
       clientMessageId: "cm-goal",
       queued: false,
     });
-    expect(
-      sent.find(
-        (m: any) =>
-          m.type === "user_input" && m.clientMessageId === "cm-goal",
-      ),
-    ).toMatchObject({
+    const bridgeUserInputs = sent.filter(
+      (m: any) => m.type === "user_input" && m.clientMessageId === "cm-goal",
+    );
+    expect(bridgeUserInputs).toHaveLength(1);
+    expect(bridgeUserInputs[0]).toMatchObject({
       type: "user_input",
       text: "/goal Ship it",
       isCodexBridgeCommand: true,
     });
+    expect(bridgeUserInputs[0]).not.toHaveProperty("userMessageUuid");
+    expect(bridgeUserInputs[0]).not.toHaveProperty("codexBridgeCommandId");
     const assistant = sent.find((m: any) => m.type === "assistant");
-    expect(assistant).toMatchObject({ isCodexBridgeCommand: true });
+    expect(assistant).toMatchObject({ type: "assistant" });
+    expect(assistant).not.toHaveProperty("isCodexBridgeCommand");
+    expect(assistant).not.toHaveProperty("codexBridgeCommandId");
     expect(assistant.message.content[0].text).toContain(
       "Handled bridge command: /goal Ship it",
     );
     expect(session.process.handleBridgeSlashCommand).toHaveBeenCalledWith(
       "/goal Ship it",
+      "cm-goal",
     );
     expect(session.process.sendInput).not.toHaveBeenCalled();
     expect(session.process.sendInputStructured).not.toHaveBeenCalled();
@@ -2795,6 +2803,51 @@ describe("BridgeWebSocketServer resume/get_history flow", () => {
       type: "user_input",
       text: "real turn",
       userMessageUuid: "codex:user-turn:1",
+    });
+
+    bridge.close();
+  });
+
+  it("sends cached Codex bridge slash commands through supported_commands", async () => {
+    const bridge = new BridgeWebSocketServer({ server: httpServer });
+    const ws = {
+      readyState: OPEN_STATE,
+      send: vi.fn(),
+    } as any;
+
+    await (bridge as any).handleClientMessage(
+      {
+        type: "start",
+        projectPath: "/tmp/project-codex",
+        provider: "codex",
+      },
+      ws,
+    );
+    const created = ws.send.mock.calls
+      .map((c: unknown[]) => JSON.parse(c[0] as string))
+      .find((m: any) => m.type === "system" && m.subtype === "session_created");
+    const sessionId = created.sessionId as string;
+    (bridge as any).sessionManager.getCachedCommands = vi.fn(() => ({
+      slashCommands: ["resume", "goal", "experimental"],
+      skills: [],
+      apps: [],
+      plugins: [],
+    }));
+
+    ws.send.mockClear();
+    await (bridge as any).handleClientMessage(
+      { type: "get_history", sessionId },
+      ws,
+    );
+
+    const supported = ws.send.mock.calls
+      .map((c: unknown[]) => JSON.parse(c[0] as string))
+      .find((m: any) => m.type === "system" && m.subtype === "supported_commands");
+    expect(supported).toMatchObject({
+      slashCommands: ["resume", "goal", "experimental"],
+      skills: [],
+      apps: [],
+      plugins: [],
     });
 
     bridge.close();
@@ -2879,6 +2932,7 @@ describe("BridgeWebSocketServer resume/get_history flow", () => {
     );
     expect(session.process.handleBridgeSlashCommand).toHaveBeenCalledWith(
       "/resume",
+      "cm-resume",
     );
     expect(session.process.sendInput).not.toHaveBeenCalled();
 
@@ -3015,10 +3069,12 @@ describe("BridgeWebSocketServer resume/get_history flow", () => {
         type: "user_input",
         text: "/goal",
         isCodexBridgeCommand: true,
+        codexBridgeCommandId: "bridge-goal",
       },
       {
         type: "assistant",
         isCodexBridgeCommand: true,
+        codexBridgeCommandId: "bridge-goal",
         message: {
           id: "bridge-command-reply",
           role: "assistant",
@@ -3080,6 +3136,192 @@ describe("BridgeWebSocketServer resume/get_history flow", () => {
       {
         role: "assistant",
         uuid: undefined,
+        content: [{ type: "text", text: "first answer" }],
+      },
+    ]);
+
+    bridge.close();
+  });
+
+  it("keeps first real assistant when bridge slash command starts codex history", async () => {
+    const bridge = new BridgeWebSocketServer({ server: httpServer });
+    const ws = {
+      readyState: OPEN_STATE,
+      send: vi.fn(),
+    } as any;
+
+    (bridge as any).handleClientMessage(
+      {
+        type: "start",
+        projectPath: "/tmp/project-codex",
+        provider: "codex",
+      },
+      ws,
+    );
+    await Promise.resolve();
+
+    const created = ws.send.mock.calls
+      .map((c: unknown[]) => JSON.parse(c[0] as string))
+      .find((m: any) => m.type === "system" && m.subtype === "session_created");
+    const sessionId = created.sessionId as string;
+    const session = (bridge as any).sessionManager.get(sessionId);
+    session.process.sessionId = "thread-source";
+    session.process.forkThread.mockResolvedValueOnce({
+      threadId: "thread-forked",
+      thread: { id: "thread-forked", turns: [] },
+    });
+    session.history = [
+      {
+        type: "user_input",
+        text: "/goal",
+        isCodexBridgeCommand: true,
+        codexBridgeCommandId: "bridge-goal",
+      },
+      {
+        type: "assistant",
+        isCodexBridgeCommand: true,
+        codexBridgeCommandId: "bridge-goal",
+        message: {
+          id: "bridge-command-reply",
+          role: "assistant",
+          content: [{ type: "text", text: "Goal: Ship it" }],
+          model: "",
+        },
+      },
+      {
+        type: "user_input",
+        text: "first codex turn",
+        userMessageUuid: "codex:user-turn:1",
+      },
+      {
+        type: "assistant",
+        message: {
+          id: "a1",
+          role: "assistant",
+          content: [{ type: "text", text: "first answer" }],
+          model: "",
+        },
+      },
+    ];
+
+    ws.send.mockClear();
+    await (bridge as any).handleClientMessage(
+      {
+        type: "fork",
+        sessionId,
+        targetUuid: "codex:user-turn:1",
+      },
+      ws,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const sends = ws.send.mock.calls.map((c: unknown[]) => JSON.parse(c[0] as string));
+    const newCreated = sends.find(
+      (m: any) => m.type === "system" && m.subtype === "session_created",
+    );
+    const newSession = (bridge as any).sessionManager.get(newCreated.sessionId);
+    expect(newSession.pastMessages).toMatchObject([
+      {
+        role: "user",
+        uuid: "codex:user-turn:1",
+        content: [{ type: "text", text: "first codex turn" }],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "first answer" }],
+      },
+    ]);
+
+    bridge.close();
+  });
+
+  it("keeps real assistant when a bridge slash reply arrives later", async () => {
+    const bridge = new BridgeWebSocketServer({ server: httpServer });
+    const ws = {
+      readyState: OPEN_STATE,
+      send: vi.fn(),
+    } as any;
+
+    (bridge as any).handleClientMessage(
+      {
+        type: "start",
+        projectPath: "/tmp/project-codex",
+        provider: "codex",
+      },
+      ws,
+    );
+    await Promise.resolve();
+
+    const created = ws.send.mock.calls
+      .map((c: unknown[]) => JSON.parse(c[0] as string))
+      .find((m: any) => m.type === "system" && m.subtype === "session_created");
+    const sessionId = created.sessionId as string;
+    const session = (bridge as any).sessionManager.get(sessionId);
+    session.process.sessionId = "thread-source";
+    session.process.forkThread.mockResolvedValueOnce({
+      threadId: "thread-forked",
+      thread: { id: "thread-forked", turns: [] },
+    });
+    session.history = [
+      {
+        type: "user_input",
+        text: "/goal",
+        isCodexBridgeCommand: true,
+        codexBridgeCommandId: "bridge-goal",
+      },
+      {
+        type: "user_input",
+        text: "first codex turn",
+        userMessageUuid: "codex:user-turn:1",
+      },
+      {
+        type: "assistant",
+        message: {
+          id: "a1",
+          role: "assistant",
+          content: [{ type: "text", text: "first answer" }],
+          model: "",
+        },
+      },
+      {
+        type: "assistant",
+        isCodexBridgeCommand: true,
+        codexBridgeCommandId: "bridge-goal",
+        message: {
+          id: "bridge-command-reply",
+          role: "assistant",
+          content: [{ type: "text", text: "Goal: Ship it" }],
+          model: "",
+        },
+      },
+    ];
+
+    ws.send.mockClear();
+    await (bridge as any).handleClientMessage(
+      {
+        type: "fork",
+        sessionId,
+        targetUuid: "codex:user-turn:1",
+      },
+      ws,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const sends = ws.send.mock.calls.map((c: unknown[]) => JSON.parse(c[0] as string));
+    const newCreated = sends.find(
+      (m: any) => m.type === "system" && m.subtype === "session_created",
+    );
+    const newSession = (bridge as any).sessionManager.get(newCreated.sessionId);
+    expect(newSession.pastMessages).toMatchObject([
+      {
+        role: "user",
+        uuid: "codex:user-turn:1",
+        content: [{ type: "text", text: "first codex turn" }],
+      },
+      {
+        role: "assistant",
         content: [{ type: "text", text: "first answer" }],
       },
     ]);

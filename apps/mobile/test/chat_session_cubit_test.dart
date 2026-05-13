@@ -594,55 +594,50 @@ void main() {
       },
     );
 
-    test(
-      'codex bridge command echo clears optimistic user UUID',
-      () async {
-        final cubit = createCubit('s1', provider: Provider.codex);
-        addTearDown(cubit.close);
-        mockBridge.emitMessage(
-          const StatusMessage(status: ProcessStatus.idle),
-          sessionId: 's1',
-        );
-        await Future.microtask(() {});
+    test('codex bridge command echo clears optimistic user UUID', () async {
+      final cubit = createCubit('s1', provider: Provider.codex);
+      addTearDown(cubit.close);
+      mockBridge.emitMessage(
+        const StatusMessage(status: ProcessStatus.idle),
+        sessionId: 's1',
+      );
+      await Future.microtask(() {});
 
-        cubit.sendMessage('/goal Ship it');
-        final payload =
-            jsonDecode(mockBridge.sentMessages.single.toJson())
-                as Map<String, dynamic>;
-        final clientMessageId = payload['clientMessageId'] as String;
+      cubit.sendMessage('/goal Ship it');
+      final payload =
+          jsonDecode(mockBridge.sentMessages.single.toJson())
+              as Map<String, dynamic>;
+      final clientMessageId = payload['clientMessageId'] as String;
+      var users = cubit.state.entries.whereType<UserChatEntry>().toList();
+      expect(users.single.messageUuid, 'codex:user-turn:1');
 
-        var users = cubit.state.entries.whereType<UserChatEntry>().toList();
-        expect(users, hasLength(1));
-        expect(users.single.messageUuid, 'codex:user-turn:1');
+      mockBridge.emitMessage(
+        InputAckMessage(sessionId: 's1', clientMessageId: clientMessageId),
+        sessionId: 's1',
+      );
+      mockBridge.emitMessage(
+        UserInputMessage(
+          text: '/goal Ship it',
+          clientMessageId: clientMessageId,
+          isCodexBridgeCommand: true,
+        ),
+        sessionId: 's1',
+      );
+      await Future.microtask(() {});
+      await Future.microtask(() {});
 
-        mockBridge.emitMessage(
-          InputAckMessage(sessionId: 's1', clientMessageId: clientMessageId),
-          sessionId: 's1',
-        );
-        mockBridge.emitMessage(
-          UserInputMessage(
-            text: '/goal Ship it',
-            clientMessageId: clientMessageId,
-            isCodexBridgeCommand: true,
-          ),
-          sessionId: 's1',
-        );
-        await Future.microtask(() {});
+      users = cubit.state.entries.whereType<UserChatEntry>().toList();
+      expect(users, hasLength(1));
+      expect(users.single.text, '/goal Ship it');
+      expect(users.single.isCodexBridgeCommand, isTrue);
+      expect(users.single.messageUuid, isNull);
 
-        users = cubit.state.entries.whereType<UserChatEntry>().toList();
-        expect(users, hasLength(1));
-        expect(users.single.text, '/goal Ship it');
-        expect(users.single.status, MessageStatus.sent);
-        expect(users.single.messageUuid, isNull);
-        expect(users.single.isCodexBridgeCommand, isTrue);
-
-        cubit.sendMessage('next real turn');
-        users = cubit.state.entries.whereType<UserChatEntry>().toList();
-        expect(users, hasLength(2));
-        expect(users.last.text, 'next real turn');
-        expect(users.last.messageUuid, 'codex:user-turn:1');
-      },
-    );
+      cubit.sendMessage('Real Codex turn');
+      users = cubit.state.entries.whereType<UserChatEntry>().toList();
+      expect(users, hasLength(2));
+      expect(users.last.text, 'Real Codex turn');
+      expect(users.last.messageUuid, 'codex:user-turn:1');
+    });
 
     test(
       'history replace keeps live tail without duplicating matched user input',

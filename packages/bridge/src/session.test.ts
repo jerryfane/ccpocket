@@ -177,7 +177,7 @@ describe("SessionManager codex path", () => {
       ],
     } satisfies ServerMessage);
 
-    expect(manager.getCachedCommands("/tmp/project-codex")).toMatchObject({
+    expect(manager.getCachedCommands("/tmp/project-codex", "codex")).toMatchObject({
       plugins: ["sample"],
       pluginMetadata: [
         expect.objectContaining({
@@ -185,6 +185,36 @@ describe("SessionManager codex path", () => {
           path: "plugin://sample@test",
         }),
       ],
+    });
+  });
+
+  it("scopes cached commands by provider", () => {
+    const manager = new SessionManager(() => {});
+    manager.create(
+      "/tmp/project-shared",
+      undefined,
+      undefined,
+      undefined,
+      "codex",
+    );
+    codexInstances[0].emit("message", {
+      type: "system",
+      subtype: "supported_commands",
+      slashCommands: ["resume", "goal", "experimental"],
+    } satisfies ServerMessage);
+
+    manager.create("/tmp/project-shared", undefined, undefined, undefined, "claude");
+    sdkInstances[0].emit("message", {
+      type: "system",
+      subtype: "supported_commands",
+      slashCommands: ["compact", "review"],
+    } satisfies ServerMessage);
+
+    expect(manager.getCachedCommands("/tmp/project-shared", "codex")).toMatchObject({
+      slashCommands: ["resume", "goal", "experimental"],
+    });
+    expect(manager.getCachedCommands("/tmp/project-shared", "claude")).toMatchObject({
+      slashCommands: ["compact", "review"],
     });
   });
 
@@ -711,7 +741,10 @@ describe("SessionManager codex path", () => {
     proc.emit("input_ready");
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(proc.handleBridgeSlashCommand).toHaveBeenCalledWith("/goal Ship it");
+    expect(proc.handleBridgeSlashCommand).toHaveBeenCalledWith(
+      "/goal Ship it",
+      "cm-goal",
+    );
     expect(proc.sendInputStructured).not.toHaveBeenCalled();
     expect(
       forwarded.some(
@@ -807,10 +840,12 @@ describe("SessionManager codex path", () => {
       }),
     ).toBe(true);
     codexInstances[0].handleBridgeSlashCommand.mockImplementationOnce(
-      async () => {
+      async (_text: string, codexBridgeCommandId?: string) => {
         codexInstances[0].emit("message", {
           type: "assistant",
-          isCodexBridgeCommand: true,
+          ...(codexBridgeCommandId
+            ? { isCodexBridgeCommand: true, codexBridgeCommandId }
+            : {}),
           message: {
             id: "goal-response",
             role: "assistant",
@@ -830,6 +865,7 @@ describe("SessionManager codex path", () => {
     expect(result).toEqual({ ok: true });
     expect(codexInstances[0].handleBridgeSlashCommand).toHaveBeenCalledWith(
       "/goal Ship it",
+      "cm-steer-goal",
     );
     expect(codexInstances[0].steerInputStructured).not.toHaveBeenCalled();
     expect(
@@ -838,7 +874,8 @@ describe("SessionManager codex path", () => {
           entry.msg.type === "user_input" &&
           entry.msg.text === "/goal Ship it" &&
           entry.msg.clientMessageId === "cm-steer-goal" &&
-          entry.msg.isCodexBridgeCommand === true,
+          entry.msg.isCodexBridgeCommand === true &&
+          !entry.msg.userMessageUuid,
       ),
     ).toBe(true);
     const userIndex = forwarded.findIndex(
@@ -848,10 +885,152 @@ describe("SessionManager codex path", () => {
     const assistantIndex = forwarded.findIndex(
       (entry) =>
         entry.msg.type === "assistant" &&
-        entry.msg.isCodexBridgeCommand === true,
+        entry.msg.message.content[0]?.type === "text" &&
+        entry.msg.message.content[0].text === "Goal set: Ship it",
     );
     expect(userIndex).toBeGreaterThanOrEqual(0);
     expect(assistantIndex).toBeGreaterThan(userIndex);
+  });
+
+  it("trims bridge slash command replies with their user command", () => {
+    const manager = new SessionManager(() => {});
+    const sessionId = manager.create(
+      "/tmp/project-codex",
+      undefined,
+      undefined,
+      undefined,
+      "codex",
+    );
+
+    for (let i = 0; i < 100; i += 1) {
+      manager.appendHistory(sessionId, {
+        type: "user_input",
+        text: `filler ${i}`,
+        userMessageUuid: `codex:user-turn:${i + 1}`,
+      } satisfies ServerMessage);
+    }
+    manager.appendHistory(sessionId, {
+      type: "user_input",
+      text: "/goal",
+      isCodexBridgeCommand: true,
+      codexBridgeCommandId: "bridge-goal",
+    } satisfies ServerMessage);
+    manager.appendHistory(sessionId, {
+      type: "assistant",
+      isCodexBridgeCommand: true,
+      codexBridgeCommandId: "bridge-goal",
+      message: {
+        id: "bridge-reply",
+        role: "assistant",
+        content: [{ type: "text", text: "Goal: Ship it" }],
+        model: "",
+      },
+    } satisfies ServerMessage);
+    for (let i = 0; i < 100; i += 1) {
+      manager.appendHistory(sessionId, {
+        type: "user_input",
+        text: `tail ${i}`,
+        userMessageUuid: `codex:user-turn:${i + 101}`,
+      } satisfies ServerMessage);
+    }
+
+    const session = manager.get(sessionId);
+    expect(session?.history).not.toContainEqual(
+      expect.objectContaining({
+        type: "assistant",
+        message: expect.objectContaining({ id: "bridge-reply" }),
+      }),
+    );
+  });
+
+  it("trims non-adjacent bridge slash replies by command id", () => {
+    const manager = new SessionManager(() => {});
+    const sessionId = manager.create(
+      "/tmp/project-codex",
+      undefined,
+      undefined,
+      undefined,
+      "codex",
+    );
+
+    for (let i = 0; i < 100; i += 1) {
+      manager.appendHistory(sessionId, {
+        type: "user_input",
+        text: `filler ${i}`,
+        userMessageUuid: `codex:user-turn:${i + 1}`,
+      } satisfies ServerMessage);
+    }
+    manager.appendHistory(sessionId, {
+      type: "user_input",
+      text: "/goal A",
+      isCodexBridgeCommand: true,
+      codexBridgeCommandId: "bridge-a",
+    } satisfies ServerMessage);
+    manager.appendHistory(sessionId, {
+      type: "user_input",
+      text: "/goal B",
+      isCodexBridgeCommand: true,
+      codexBridgeCommandId: "bridge-b",
+    } satisfies ServerMessage);
+    manager.appendHistory(sessionId, {
+      type: "assistant",
+      isCodexBridgeCommand: true,
+      codexBridgeCommandId: "bridge-b",
+      message: {
+        id: "bridge-reply-b",
+        role: "assistant",
+        content: [{ type: "text", text: "Goal B" }],
+        model: "",
+      },
+    } satisfies ServerMessage);
+    manager.appendHistory(sessionId, {
+      type: "assistant",
+      isCodexBridgeCommand: true,
+      codexBridgeCommandId: "bridge-a",
+      message: {
+        id: "bridge-reply-a",
+        role: "assistant",
+        content: [{ type: "text", text: "Goal A" }],
+        model: "",
+      },
+    } satisfies ServerMessage);
+    for (let i = 0; i < 97; i += 1) {
+      manager.appendHistory(sessionId, {
+        type: "user_input",
+        text: `tail ${i}`,
+        userMessageUuid: `codex:user-turn:${i + 101}`,
+      } satisfies ServerMessage);
+    }
+
+    const session = manager.get(sessionId);
+    expect(session?.history).not.toContainEqual(
+      expect.objectContaining({
+        type: "assistant",
+        codexBridgeCommandId: "bridge-a",
+      }),
+    );
+    expect(session?.history).toContainEqual(
+      expect.objectContaining({
+        type: "assistant",
+        codexBridgeCommandId: "bridge-b",
+      }),
+    );
+    const entries = session?.historyEntries ?? [];
+    const gapIndex = entries.findIndex(
+      (entry, index) => index > 0 && entry.seq !== entries[index - 1].seq + 1,
+    );
+    expect(gapIndex).toBeGreaterThan(0);
+    const result = manager.getHistorySince(
+      sessionId,
+      entries[gapIndex - 1].seq,
+    );
+    expect(result?.kind).toBe("snapshot");
+
+    const missingSeqResult = manager.getHistorySince(
+      sessionId,
+      entries[gapIndex - 1].seq + 1,
+    );
+    expect(missingSeqResult?.kind).toBe("snapshot");
   });
 
   it("keeps queued codex input when steer fails", async () => {

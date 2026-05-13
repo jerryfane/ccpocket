@@ -18,7 +18,11 @@ import {
   type RewindFilesResult,
 } from "./sdk-process.js";
 import { CodexProcess, type CodexStartOptions } from "./codex-process.js";
-import { isCodexBridgeSlashCommandCandidate } from "./codex-slash-commands.js";
+import {
+  isBridgeHandledCodexUserInput,
+  isCodexBridgeAssistantReply,
+  isCodexBridgeSlashCommandCandidate,
+} from "./codex-slash-commands.js";
 import type {
   ServerMessage,
   ProcessStatus,
@@ -208,6 +212,22 @@ function sanitizeCodexModel(model: unknown): string | undefined {
   return normalized;
 }
 
+function removeCodexBridgeAssistantReply(
+  session: SessionInfo,
+  command: ServerMessage,
+): void {
+  const commandId =
+    command.type === "user_input" ? command.codexBridgeCommandId : undefined;
+  const replyIndex = session.history.findIndex((message) => {
+    if (!isCodexBridgeAssistantReply(message)) return false;
+    if (!commandId) return true;
+    return message.codexBridgeCommandId === commandId;
+  });
+  if (replyIndex < 0) return;
+  session.history.splice(replyIndex, 1);
+  session.historyEntries.splice(replyIndex, 1);
+}
+
 function publicQueuedInput(item?: QueuedCodexInput): QueuedInputItem | undefined {
   if (!item) return undefined;
   return {
@@ -221,6 +241,20 @@ function publicQueuedInput(item?: QueuedCodexInput): QueuedInputItem | undefined
   };
 }
 
+type CommandCacheValue = {
+  slashCommands: string[];
+  skills: string[];
+  skillMetadata?: Array<Record<string, unknown>>;
+  apps: string[];
+  appMetadata?: Array<Record<string, unknown>>;
+  plugins: string[];
+  pluginMetadata?: Array<Record<string, unknown>>;
+};
+
+function commandCacheKey(projectPath: string, provider: Provider): string {
+  return `${provider}\0${projectPath}`;
+}
+
 export class SessionManager {
   private sessions = new Map<string, SessionInfo>();
   private onMessage: (sessionId: string, msg: ServerMessage) => void;
@@ -230,19 +264,8 @@ export class SessionManager {
   private worktreeStore: WorktreeStore | null;
   private onSessionUpdated: SessionUpdatedCallback | null;
 
-  /** Cache slash commands per project path for early loading on subsequent sessions. */
-  private commandCache = new Map<
-    string,
-    {
-      slashCommands: string[];
-      skills: string[];
-      skillMetadata?: Array<Record<string, unknown>>;
-      apps: string[];
-      appMetadata?: Array<Record<string, unknown>>;
-      plugins: string[];
-      pluginMetadata?: Array<Record<string, unknown>>;
-    }
-  >();
+  /** Cache slash commands per provider/project for early loading on later sessions. */
+  private commandCache = new Map<string, CommandCacheValue>();
 
   constructor(
     onMessage: (sessionId: string, msg: ServerMessage) => void,
@@ -354,31 +377,31 @@ export class SessionManager {
             msg.plugins ||
             msg.pluginMetadata)
         ) {
-          this.commandCache.set(projectPath, {
+          const cacheKey = commandCacheKey(projectPath, effectiveProvider);
+          const existingCache = this.commandCache.get(cacheKey);
+          this.commandCache.set(cacheKey, {
             slashCommands:
               msg.slashCommands ??
-              this.commandCache.get(projectPath)?.slashCommands ??
+              existingCache?.slashCommands ??
               [],
-            skills:
-              msg.skills ?? this.commandCache.get(projectPath)?.skills ?? [],
+            skills: msg.skills ?? existingCache?.skills ?? [],
             skillMetadata:
               (msg.skillMetadata as
                 | Array<Record<string, unknown>>
                 | undefined) ??
-              this.commandCache.get(projectPath)?.skillMetadata,
-            apps: msg.apps ?? this.commandCache.get(projectPath)?.apps ?? [],
+              existingCache?.skillMetadata,
+            apps: msg.apps ?? existingCache?.apps ?? [],
             appMetadata:
               (msg.appMetadata as
                 | Array<Record<string, unknown>>
                 | undefined) ??
-              this.commandCache.get(projectPath)?.appMetadata,
-            plugins:
-              msg.plugins ?? this.commandCache.get(projectPath)?.plugins ?? [],
+              existingCache?.appMetadata,
+            plugins: msg.plugins ?? existingCache?.plugins ?? [],
             pluginMetadata:
               (msg.pluginMetadata as
                 | Array<Record<string, unknown>>
                 | undefined) ??
-              this.commandCache.get(projectPath)?.pluginMetadata,
+              existingCache?.pluginMetadata,
           });
         }
 
@@ -703,12 +726,47 @@ export class SessionManager {
     }
 
     const deltaEntries = entries.filter((entry) => entry.seq > sinceSeq);
+    if (this.historyDeltaCrossesSequenceGap(entries, deltaEntries, sinceSeq)) {
+      return {
+        kind: "snapshot",
+        fromSeq: firstSeq,
+        toSeq,
+        entries: [...entries],
+        reason: "compacted",
+      };
+    }
     return {
       kind: "delta",
       fromSeq: deltaEntries[0]?.seq ?? toSeq + 1,
       toSeq,
       entries: deltaEntries,
     };
+  }
+
+  private historyDeltaCrossesSequenceGap(
+    entries: HistoryEntry[],
+    deltaEntries: HistoryEntry[],
+    sinceSeq: number,
+  ): boolean {
+    const firstSeq = entries[0]?.seq;
+    const lastSeq = entries.at(-1)?.seq;
+    if (
+      firstSeq !== undefined &&
+      lastSeq !== undefined &&
+      sinceSeq >= firstSeq &&
+      sinceSeq <= lastSeq &&
+      !entries.some((entry) => entry.seq === sinceSeq)
+    ) {
+      return true;
+    }
+
+    if (deltaEntries.length === 0) return false;
+    let expectedSeq = Math.max(sinceSeq + 1, firstSeq ?? sinceSeq + 1);
+    for (const entry of deltaEntries) {
+      if (entry.seq !== expectedSeq) return true;
+      expectedSeq = entry.seq + 1;
+    }
+    return false;
   }
 
   list(): SessionSummary[] {
@@ -1009,7 +1067,7 @@ export class SessionManager {
     for (const message of session.history) {
       if (message.type !== "user_input") continue;
       if (message.isMeta === true) continue;
-      if (message.isCodexBridgeCommand === true) continue;
+      if (isBridgeHandledCodexUserInput(message)) continue;
       observe(
         "userMessageUuid" in message ? message.userMessageUuid : undefined,
       );
@@ -1029,8 +1087,11 @@ export class SessionManager {
       // mobile client renders history snapshots directly; preferentially
       // preserving user_input/system entries makes long sessions degrade into
       // a run of user bubbles after compaction.
-      session.history.shift();
+      const removed = session.history.shift();
       session.historyEntries.shift();
+      if (removed && isBridgeHandledCodexUserInput(removed)) {
+        removeCodexBridgeAssistantReply(session, removed);
+      }
     }
 
     session.historyLowWatermark =
@@ -1238,6 +1299,7 @@ export class SessionManager {
       try {
         const handled = await session.process.handleBridgeSlashCommand(
           queued.text,
+          queued.clientMessageId ?? queued.itemId,
         );
         if (!handled) {
           this.sendQueuedCodexInput(session, queued);
@@ -1301,7 +1363,10 @@ export class SessionManager {
 
     if (this.isPlainBridgeSlashCommand(queued)) {
       void session.process
-        .handleBridgeSlashCommand(queued.text)
+        .handleBridgeSlashCommand(
+          queued.text,
+          queued.clientMessageId ?? queued.itemId,
+        )
         .then((handled) => {
           if (!handled) this.sendQueuedCodexInput(session, queued);
         })
@@ -1347,7 +1412,10 @@ export class SessionManager {
       ...(queued.clientMessageId ? { clientMessageId: queued.clientMessageId } : {}),
       ...(queued.userMessageUuid ? { userMessageUuid: queued.userMessageUuid } : {}),
       ...(this.isPlainBridgeSlashCommand(queued)
-        ? { isCodexBridgeCommand: true }
+        ? {
+            isCodexBridgeCommand: true,
+            codexBridgeCommandId: queued.clientMessageId ?? queued.itemId,
+          }
         : {}),
       timestamp: new Date().toISOString(),
       ...(queued.imageCount ? { imageCount: queued.imageCount } : {}),
@@ -1357,18 +1425,9 @@ export class SessionManager {
 
   getCachedCommands(
     projectPath: string,
-  ):
-    | {
-        slashCommands: string[];
-        skills: string[];
-        skillMetadata?: Array<Record<string, unknown>>;
-        apps: string[];
-        appMetadata?: Array<Record<string, unknown>>;
-        plugins: string[];
-        pluginMetadata?: Array<Record<string, unknown>>;
-      }
-    | undefined {
-    return this.commandCache.get(projectPath);
+    provider: Provider,
+  ): CommandCacheValue | undefined {
+    return this.commandCache.get(commandCacheKey(projectPath, provider));
   }
 
   /** Get worktree store for external use (e.g., resume_session in websocket.ts). */
@@ -1578,7 +1637,7 @@ export class SessionManager {
     for (const msg of session.history) {
       if (
         msg.type === "user_input" &&
-        msg.isCodexBridgeCommand !== true &&
+        !isBridgeHandledCodexUserInput(msg) &&
         !(
           "userMessageUuid" in msg &&
           (msg as Record<string, unknown>).userMessageUuid

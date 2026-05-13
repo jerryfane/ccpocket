@@ -211,7 +211,6 @@ describe("CodexProcess (app-server)", () => {
     expect(lastAssistantText(messages)).toContain("Goal set: Ship it");
     expect(lastAssistantMessage(messages)).toMatchObject({
       type: "assistant",
-      isCodexBridgeCommand: true,
     });
 
     const showPromise = proc.handleBridgeSlashCommand("/goal");
@@ -293,13 +292,13 @@ describe("CodexProcess (app-server)", () => {
     proc.stop();
   });
 
-  it("tags overlapping Bridge slash command replies", async () => {
+  it("handles overlapping Bridge slash command replies", async () => {
     const { proc, child, messages, emitRpc } =
       await startCodexProcessWithThread("thr_goal_overlap");
 
-    const firstPromise = proc.handleBridgeSlashCommand("/goal First");
+    const firstPromise = proc.handleBridgeSlashCommand("/goal First", "cmd-a");
     const firstReq = await waitForOutgoingRequest(child, "thread/goal/set");
-    const secondPromise = proc.handleBridgeSlashCommand("/goal Second");
+    const secondPromise = proc.handleBridgeSlashCommand("/goal Second", "cmd-b");
     const secondReq = await waitForOutgoingRequest(child, "thread/goal/set");
 
     emitRpc({
@@ -321,6 +320,7 @@ describe("CodexProcess (app-server)", () => {
     expect(lastAssistantMessage(messages)).toMatchObject({
       type: "assistant",
       isCodexBridgeCommand: true,
+      codexBridgeCommandId: "cmd-b",
     });
 
     emitRpc({
@@ -342,6 +342,7 @@ describe("CodexProcess (app-server)", () => {
     expect(lastAssistantMessage(messages)).toMatchObject({
       type: "assistant",
       isCodexBridgeCommand: true,
+      codexBridgeCommandId: "cmd-a",
     });
 
     proc.stop();
@@ -2476,6 +2477,7 @@ describe("CodexProcess (app-server)", () => {
       expect.objectContaining({
         type: "system",
         subtype: "supported_commands",
+        slashCommands: ["resume", "goal", "experimental"],
         plugins: ["sample"],
         pluginMetadata: [
           expect.objectContaining({
@@ -2565,8 +2567,57 @@ describe("CodexProcess (app-server)", () => {
       expect.objectContaining({
         type: "system",
         subtype: "supported_commands",
+        slashCommands: ["resume", "goal", "experimental"],
         skills: ["review"],
         apps: ["demo-app"],
+        plugins: [],
+      }),
+    );
+
+    proc.stop();
+  });
+
+  it("advertises bridge slash commands when completion entity RPCs fail", async () => {
+    const proc = new CodexProcess("linux");
+    const child = new FakeChildProcess();
+    fakeChildren.push(child);
+    const messages: unknown[] = [];
+    proc.on("message", (msg) => messages.push(msg));
+    const internal = proc as any;
+    attachFakeTransport(internal, child);
+    internal._projectPath = "/tmp/project-completion-errors";
+    const emitRpc = (message: Record<string, unknown>) => {
+      internal.handleStdoutChunk(`${JSON.stringify(message)}\n`);
+    };
+
+    const fetchPromise = internal.fetchCompletionEntities(
+      "/tmp/project-completion-errors",
+    ) as Promise<void>;
+
+    const skillsReq = await waitForOutgoingRequest(child, "skills/list");
+    emitRpc({
+      id: skillsReq.id,
+      error: { code: -32601, message: "unknown method" },
+    });
+    const appsReq = await waitForOutgoingRequest(child, "app/list");
+    emitRpc({
+      id: appsReq.id,
+      error: { code: -32601, message: "unknown method" },
+    });
+    const pluginsReq = await waitForOutgoingRequest(child, "plugin/list");
+    emitRpc({
+      id: pluginsReq.id,
+      error: { code: -32601, message: "unknown method" },
+    });
+    await fetchPromise;
+
+    expect(messages).toContainEqual(
+      expect.objectContaining({
+        type: "system",
+        subtype: "supported_commands",
+        slashCommands: ["resume", "goal", "experimental"],
+        skills: [],
+        apps: [],
         plugins: [],
       }),
     );

@@ -1,7 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { parseCodexBridgeSlashCommand } from "./codex-slash-commands.js";
+import {
+  codexBridgeSlashCommandNames,
+  isCodexBridgeSlashCommandCandidate,
+  parseCodexBridgeSlashCommand,
+} from "./codex-slash-commands.js";
 
 describe("parseCodexBridgeSlashCommand", () => {
+  it("exposes the Bridge-supported command registry", () => {
+    expect(codexBridgeSlashCommandNames()).toEqual([
+      "resume",
+      "goal",
+      "experimental",
+    ]);
+    expect(isCodexBridgeSlashCommandCandidate("/resume")).toBe(true);
+    expect(isCodexBridgeSlashCommandCandidate("/goal Ship it")).toBe(true);
+    expect(isCodexBridgeSlashCommandCandidate("/experimental")).toBe(true);
+    expect(isCodexBridgeSlashCommandCandidate("/review")).toBe(false);
+  });
+
   it("returns null for non-slash and unknown slash commands", () => {
     expect(parseCodexBridgeSlashCommand("hello")).toBeNull();
     expect(parseCodexBridgeSlashCommand("/unknown")).toBeNull();

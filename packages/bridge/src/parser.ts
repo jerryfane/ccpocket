@@ -441,6 +441,7 @@ export type ServerMessage =
       message: AssistantMessage;
       messageUuid?: string;
       isCodexBridgeCommand?: boolean;
+      codexBridgeCommandId?: string;
     }
   | {
       type: "tool_result";
@@ -555,9 +556,10 @@ export type ServerMessage =
       text: string;
       clientMessageId?: string;
       userMessageUuid?: string;
+      isCodexBridgeCommand?: boolean;
+      codexBridgeCommandId?: string;
       isSynthetic?: boolean;
       isMeta?: boolean;
-      isCodexBridgeCommand?: boolean;
       imageCount?: number;
     }
   | { type: "window_list"; windows: WindowInfo[] }

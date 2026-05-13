@@ -1,3 +1,5 @@
+import type { ServerMessage } from "./parser.js";
+
 export type CodexBridgeSlashCommand =
   | { type: "goal"; action: "show" }
   | { type: "goal"; action: "set"; objective: string }
@@ -13,11 +15,46 @@ export type CodexBridgeSlashCommand =
       message: string;
     };
 
+export const CODEX_BRIDGE_SLASH_COMMAND_NAMES = [
+  "resume",
+  "goal",
+  "experimental",
+] as const;
+
+export type CodexBridgeSlashCommandName =
+  (typeof CODEX_BRIDGE_SLASH_COMMAND_NAMES)[number];
+
 const GOAL_SUBCOMMANDS = new Set(["pause", "resume", "clear"]);
-const BRIDGE_HANDLED_COMMAND_PATTERN = /^\/(?:goal|experimental|resume)(?:\s|$)/;
+const BRIDGE_HANDLED_COMMAND_PATTERN = new RegExp(
+  `^/(?:${CODEX_BRIDGE_SLASH_COMMAND_NAMES.join("|")})(?:\\s|$)`,
+);
 
 export function isCodexBridgeSlashCommandCandidate(input: string): boolean {
   return BRIDGE_HANDLED_COMMAND_PATTERN.test(input.trim());
+}
+
+export function codexBridgeSlashCommandNames(): CodexBridgeSlashCommandName[] {
+  return [...CODEX_BRIDGE_SLASH_COMMAND_NAMES];
+}
+
+export function isCodexBridgeAssistantReply(
+  message: ServerMessage,
+): message is Extract<ServerMessage, { type: "assistant" }> & {
+  isCodexBridgeCommand: true;
+} {
+  return message.type === "assistant" && message.isCodexBridgeCommand === true;
+}
+
+export function isBridgeHandledCodexUserInput(
+  message: ServerMessage,
+): boolean {
+  return (
+    message.type === "user_input" &&
+    message.isMeta !== true &&
+    (message.isCodexBridgeCommand === true ||
+      (!message.userMessageUuid &&
+        isCodexBridgeSlashCommandCandidate(message.text)))
+  );
 }
 
 export function parseCodexBridgeSlashCommand(
@@ -87,7 +124,7 @@ function parseResumeCommand(args: string): CodexBridgeSlashCommand {
 }
 
 function invalid(
-  command: "goal" | "experimental" | "resume",
+  command: CodexBridgeSlashCommandName,
   message: string,
 ): CodexBridgeSlashCommand {
   return { type: "invalid", command, message };
